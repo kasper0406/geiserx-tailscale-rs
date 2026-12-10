@@ -2347,14 +2347,9 @@ impl PeerTracker {
         let (mut upserts, deletions) = self.apply_peer_patches(patches, now);
 
         // Re-install the netmap the fold above just produced, whole: the expiry pass again over
-        // every peer, then each surviving inactive disco key claimed again (a key nobody holds any
-        // more, whether a patch or that pass released it, comes back to a peer that still holds
-        // it), each peer an upsert.
+        // every peer, each peer an upsert. An inactive disco key a patch or that pass released
+        // already resolves to a peer that still holds it (`PeerDb::set_inactive_disco_key`).
         upserts.extend(self.reevaluate_expiry(now));
-        for (&id, disco) in &self.endpoint_disco {
-            self.peer_db
-                .set_inactive_disco_key(id, disco.inactive_key());
-        }
         upserts.extend(self.peer_db.peers().keys());
 
         (upserts, deletions)
@@ -9126,6 +9121,95 @@ mod peer_identity_tests {
         assert_eq!(owner(&net, addr), Some(2));
         assert_eq!(owner(&net, IpAddr::from([192, 0, 2, 9])), Some(1));
         assert_eq!(net.wg.peer_id(key(1)), Some(ts_tunnel::PeerId(net.id(1).0)));
+    }
+
+    /// How B leaves the inactive disco key it shares with A, in
+    /// [`an_inactive_disco_key_returns_to_its_remaining_holder`].
+    #[derive(Debug, Clone, Copy)]
+    enum Leave {
+        /// B's node key rotates in a whole set that lists B's row first.
+        RotatedBeforeA,
+        /// The same, with A's row first: `Rebuild` installs rows in control-ID order, so a lower
+        /// node ID holding the key comes first.
+        RotatedAfterA,
+        /// B's key expires on the timer.
+        ExpiredOnTheTimer,
+        /// A delta removes B.
+        Removed,
+    }
+
+    /// A and B hold disco key X as their inactive key, and B claimed it last. However B lets it
+    /// go, X then resolves to A, whatever the row order, as Go's `nodesOfDisco` is a set and B's
+    /// departure removes only B (`wgengine/magicsock/peermap.go:233-276`).
+    ///
+    /// X is control's key for A. For the rotation and the removal it is control's key for B too.
+    /// For the timer, B's key from control is another one, Y, and B holds X from TSMP: an expired
+    /// B starts again from Y, so it lets X go rather than taking it as its active key.
+    #[tokio::test]
+    async fn an_inactive_disco_key_returns_to_its_remaining_holder() {
+        let shared = DiscoPublicKey::from([9; 32]);
+        let now = local_now();
+        for leave in [
+            Leave::RotatedBeforeA,
+            Leave::RotatedAfterA,
+            Leave::ExpiredOnTheTimer,
+            Leave::Removed,
+        ] {
+            let mut net = Harness::new();
+            let a_row = row(1, "a", 7, 9, 1);
+            let timer = matches!(leave, Leave::ExpiredOnTheTimer);
+            let mut b_row = row(2, "b", 8, if timer { 10 } else { 9 }, 2);
+            b_row.node_key_expiry = Some(now + TimeDelta::hours(1));
+            net.install_at(
+                ts_control::PeerUpdate::Full(vec![a_row.clone(), b_row]),
+                now,
+            );
+            let (a, b) = (net.id(1), net.id(2));
+            assert!(
+                net.tracker
+                    .learn_disco_key(a, DiscoPublicKey::from([0x55; 32]))
+            );
+            if timer {
+                assert!(net.tracker.learn_disco_key(b, shared));
+                assert!(
+                    net.tracker
+                        .observe_disco_key(b, DiscoPublicKey::from([10; 32]))
+                );
+            } else {
+                assert!(
+                    net.tracker
+                        .learn_disco_key(b, DiscoPublicKey::from([0x66; 32]))
+                );
+            }
+            let known = |net: &Harness| {
+                let found = net.tracker.peer_db.peer_by_known_disco_key(&shared);
+                found.map(|(id, _, matched)| (id, matched))
+            };
+            assert_eq!(known(&net), Some((b, DiscoKeyMatch::Inactive)), "{leave:?}");
+
+            let b_rotated = row(2, "b", 18, 19, 2);
+            match leave {
+                Leave::RotatedBeforeA => {
+                    net.install_at(ts_control::PeerUpdate::Full(vec![b_rotated, a_row]), now);
+                }
+                Leave::RotatedAfterA => {
+                    net.install_at(ts_control::PeerUpdate::Full(vec![a_row, b_rotated]), now);
+                }
+                Leave::ExpiredOnTheTimer => {
+                    net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+                }
+                Leave::Removed => {
+                    net.install_at(
+                        ts_control::PeerUpdate::Delta {
+                            upsert: Vec::new(),
+                            remove: vec![2],
+                        },
+                        now,
+                    );
+                }
+            }
+            assert_eq!(known(&net), Some((a, DiscoKeyMatch::Inactive)), "{leave:?}");
+        }
     }
 
     /// Go `magicsock_test.go:1805` `TestSetNetworkMapChangingNodeKey`: node 1 with key 1 is

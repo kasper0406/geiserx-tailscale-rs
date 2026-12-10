@@ -102,7 +102,12 @@ struct IndexState {
     /// ([`peer_by_known_disco_key`](PeerDb::peer_by_known_disco_key)); the send path never reads it.
     /// Maintained out of band by the peer tracker ([`PeerDb::set_inactive_disco_key`]), because a
     /// control [`Node`] carries only one disco key.
-    inactive_disco_idx: Index<DiscoPublicKey>,
+    ///
+    /// Every peer that holds the key, in the order they claimed it; a lookup takes the latest
+    /// claim. A peer that lets the key go leaves only itself, so the key resolves to the latest
+    /// remaining holder whatever order the rows are installed in, as Go's `nodesOfDisco` is a set
+    /// (`wgengine/magicsock/peermap.go:53-56`).
+    inactive_disco_idx: HashMap<DiscoPublicKey, smallvec::SmallVec<[PeerId; 1]>>,
     /// Reverse of [`inactive_disco_idx`](Self::inactive_disco_idx), so the entry can be retracted
     /// when the peer's inactive key changes or the peer leaves the db.
     inactive_disco: HashMap<PeerId, DiscoPublicKey>,
@@ -489,7 +494,7 @@ impl PeerDb {
         let (id, matched) = match self.index_state.disco_idx.get(key) {
             Some(&id) => (id, DiscoKeyMatch::Active),
             None => (
-                self.index_state.inactive_disco_idx.get(key).copied()?,
+                *self.index_state.inactive_disco_idx.get(key)?.last()?,
                 DiscoKeyMatch::Inactive,
             ),
         };
@@ -509,33 +514,22 @@ impl PeerDb {
     /// direct path reads this index from the published peer state, so a change here must be
     /// published even when the stored row is the same.
     ///
-    /// Restating the peer's claim unchanged claims nothing new: a key another peer registered
-    /// later stays that peer's, and only a key nobody holds any more comes back to this one.
+    /// Restating the peer's claim unchanged changes nothing: a key another peer claimed later
+    /// stays that peer's. When the later claimant lets the key go, it resolves to this peer again
+    /// at once, whatever order the rows are installed in.
     pub fn set_inactive_disco_key(&mut self, id: PeerId, key: Option<DiscoPublicKey>) {
         let idx = &mut self.index_state;
         if idx.inactive_disco.get(&id).copied() == key {
-            if let Some(key) = key
-                && !idx.inactive_disco_idx.contains_key(&key)
-            {
-                idx.inactive_disco_idx.insert(key, id);
-                self.changes += 1;
-            }
             return;
         }
 
-        // Guarded remove, as everywhere else: only retract a mapping that is still ours.
-        if let Some(previous) = idx.inactive_disco.remove(&id)
-            && idx
-                .inactive_disco_idx
-                .get(&previous)
-                .is_some_and(|&x| x == id)
-        {
-            idx.inactive_disco_idx.remove(&previous);
+        if let Some(previous) = idx.inactive_disco.remove(&id) {
+            delete_holder(&mut idx.inactive_disco_idx, &previous, id);
         }
 
         if let Some(key) = key {
             idx.inactive_disco.insert(id, key);
-            idx.inactive_disco_idx.insert(key, id);
+            idx.inactive_disco_idx.entry(key).or_default().push(id);
         }
         self.changes += 1;
     }
@@ -596,7 +590,7 @@ impl IndexState {
         }
 
         if let Some(key) = self.inactive_disco.remove(&id) {
-            delete_if_owned(&mut self.inactive_disco_idx, &key, id);
+            delete_holder(&mut self.inactive_disco_idx, &key, id);
         }
     }
 
@@ -1223,8 +1217,8 @@ mod test {
 
     /// CodeRabbit on #740: B registered the inactive key both peers hold after A did, so B owns
     /// it. A map that restates both rows unchanged, in either order, leaves B the owner and is
-    /// no change to publish: the direct path would otherwise bind B's pings to A. A key nobody
-    /// holds any more comes back to a peer that restates it.
+    /// no change to publish: the direct path would otherwise bind B's pings to A. Once B lets
+    /// the key go, it resolves to A, which still holds it, with no restatement needed.
     #[test]
     fn an_unchanged_inactive_key_keeps_its_owner() {
         let mut db = PeerDb::default();
@@ -1251,10 +1245,12 @@ mod test {
         assert_eq!(db.changes(), changes, "nothing to publish");
 
         db.set_inactive_disco_key(id_b, None);
-        assert_eq!(owner(&db), None, "B retracted it");
-        db.set_inactive_disco_key(id_a, Some(shared));
-        assert_eq!(owner(&db), Some(id_a), "A's restated claim takes it back");
+        assert_eq!(owner(&db), Some(id_a), "B let it go, and A still holds it");
         assert!(db.changes() > changes);
+        let changes = db.changes();
+        db.set_inactive_disco_key(id_a, Some(shared));
+        assert_eq!(owner(&db), Some(id_a));
+        assert_eq!(db.changes(), changes, "A's restated claim changes nothing");
     }
 
     /// Two peers transiently claiming the same key, the ingress case of
