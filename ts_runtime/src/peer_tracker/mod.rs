@@ -196,26 +196,7 @@ enum Candidate {
     Folded(ts_control::PeerMap),
 }
 
-impl Candidate {
-    /// The set after a legacy delta: every removal before every upsert (DS1), so an id both
-    /// removed and upserted keeps the upserted row.
-    fn with_delta(self, upsert: &[Node], remove: &[ts_control::NodeId]) -> Self {
-        let gone: HashSet<ts_control::NodeId> = remove
-            .iter()
-            .copied()
-            .chain(upsert.iter().map(|row| row.id))
-            .collect();
-        let mut rows: Vec<Node> = match self {
-            Self::Rows(rows) => (*rows).clone(),
-            Self::Folded(all) => all.values().map(|row| (**row).clone()).collect(),
-        };
-        rows.retain(|row| !gone.contains(&row.id));
-        rows.extend(upsert.iter().cloned());
-        Self::Rows(Arc::new(rows))
-    }
-}
-
-/// Actor that tracks peer delta updates and emits new states.
+/// Actor that installs each whole peer set control sends and emits new states.
 pub struct PeerTracker {
     peer_db: PeerDb,
     /// The last whole peer set control offered, before admission: every row of the latest map,
@@ -224,7 +205,7 @@ pub struct PeerTracker {
     /// the lock changes or a peer's key expires (`SetControlClientStatus` from the expiry timer,
     /// `local.go:2255-2270`; `tkaFilterNetmapLocked` after a sync), so a peer kept out under the old
     /// verdicts comes back once the new ones admit it (review 88 R2-H2). `None` before the first
-    /// whole set, and after a response this tracker patched in place, until the next whole set.
+    /// whole set.
     candidate: Option<Candidate>,
     /// The control epoch the retained [`candidate`](Self::candidate) belongs to: the one the last
     /// [`EpochStarted`] fence named. A candidate is re-admitted only while the control runner is
@@ -290,7 +271,7 @@ pub struct PeerTracker {
     /// Holds the local-to-control clock delta (fed from `MapResponse.ControlTime`) and the set of
     /// peers already flagged, and is the thing that actually rewrites an expired peer. It lives
     /// here because the peer db is this fork's netmap: every site that installs a peer goes through
-    /// [`upsert_from_control`](PeerTracker::upsert_from_control), so putting the pass there is what
+    /// [`install`](PeerTracker::install), so putting the pass there is what
     /// makes "no peer is ever installed unflagged" true by construction rather than by review.
     expiry: ExpiryManager,
     /// The control runner's cell holding control's latest clock sample of its current epoch.
@@ -383,13 +364,10 @@ impl PeerTracker {
     }
 
     /// Whether `node` may be admitted to the peer db under Tailnet Lock, matching Go
-    /// `tkaFilterNetmapLocked`'s per-peer verdict (drop unsigned / failed-signature peers).
-    ///
-    /// This consults the live [`tka_authority`](Self::tka_authority) cell on each call (one `borrow`,
-    /// held only for the duration of the verdict). For a `Full` resync — which checks every peer —
-    /// prefer [`tka_authority_snapshot`](Self::tka_authority_snapshot) +
-    /// [`tka_snapshot_admits`](Self::tka_snapshot_admits) to borrow once and verify each peer a single
-    /// time; this method is the convenience wrapper for the single-peer (`Delta`/patch) sites.
+    /// `tkaFilterNetmapLocked`'s per-peer verdict (drop unsigned / failed-signature peers), under
+    /// the live [`tka_authority`](Self::tka_authority) cell: the per-peer verdict tests' entry
+    /// point to [`tka_snapshot_admits`](Self::tka_snapshot_admits). Every install site judges a
+    /// whole peer set with [`tka_keep_verdicts`](Self::tka_keep_verdicts) instead.
     ///
     /// Fail-closed and gated:
     /// - No authority ⇒ no lock synced ⇒ always admit (Go's `b.tka == nil` early return; identical to
@@ -400,9 +378,8 @@ impl PeerTracker {
     ///   node key ⇒ admit.
     /// - Authority present + signature missing or unauthorized/invalid ⇒ **drop** (Go drops peers
     ///   with a missing signature or failed `NodeKeyAuthorized` under tailnet lock).
+    #[cfg(test)]
     fn tka_admits(&self, node: &Node) -> bool {
-        // Single-peer sites (`Delta`/patch) only need the admit bool; the rotation details are used
-        // exclusively by the cross-peer `Full` filter (rotation obsolescence is whole-netmap).
         Self::tka_snapshot_admits(self.tka_authority.borrow().as_deref(), node).admitted
     }
 
@@ -413,10 +390,8 @@ impl PeerTracker {
         self.tka_authority.borrow().clone()
     }
 
-    /// The per-peer Tailnet-Lock verdict against an already-borrowed `authority` snapshot. Factored
-    /// out so both the single-peer [`tka_admits`](Self::tka_admits) and the `Full` batch path share
-    /// one verdict implementation (no divergence) while the batch path verifies each peer exactly
-    /// once.
+    /// The per-peer Tailnet-Lock verdict against an already-borrowed `authority` snapshot, so the
+    /// batch path verifies each peer exactly once.
     ///
     /// Returns whether the peer is admitted AND, for an admitted peer signed by a rotation chain, the
     /// [`RotationDetails`](ts_tka::RotationDetails) of that chain — so the `Full` path can run the
@@ -1042,6 +1017,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     /// Install a netmap update, then acknowledge it to the netmap cache with the peers it left
     /// installed.
     ///
+    /// Only a whole peer set (`PeerUpdate::Full` or `Rebuild`) is installed, as the control runner
+    /// sends one for every map. A `PeerUpdate::Delta`, `peer_patches`, `online_change` and
+    /// `peer_seen_change` are ignored with a warning; the rest of the update is applied.
+    ///
     /// The peer tracker is this runtime's node backend: it holds the installed peer set, after the
     /// Tailnet-Lock filter. Go writes its netmap cache once `setNetMapLocked` has installed the
     /// netmap and from the views it installed (`ipn/ipnlocal/local.go:7907`, and `:2717` for
@@ -1138,19 +1117,34 @@ impl PeerTracker {
             self.self_node = Some(self_node.clone());
         }
 
-        // Apply the standalone online/last-seen delta maps (channels C/D, `MapResponse.OnlineChange`
-        // / `PeerSeenChange`). These arrive keyed by control node id and may ride a response that
-        // carries NO `peer_update` (a bare online flip is the common case), so they must be applied
-        // *before* the no-peer-update early return — otherwise online status freezes at the last
-        // full-node/patch value. Each entry only ever *sets* a value (never back to unknown).
-        // `now` (above) is also the wall clock for a `PeerSeenChange: true` (Go uses `clock.Now()`).
-        let liveness_changed =
-            self.apply_liveness_changes(&msg.online_change, &msg.peer_seen_change, now);
+        // Only a whole peer set is installed. The control runner sends each map's whole set (`Full`
+        // or `Rebuild`) with its liveness and patches already folded into the rows, and the cache
+        // replay sends a `Full` set or none. A legacy delta, patches or a liveness map can come
+        // only from another sender of this message; they are ignored, not applied.
+        let whole = match &msg.peer_update {
+            Some(ts_control::PeerUpdate::Delta { .. }) => None,
+            other => other.as_ref(),
+        };
+        let delta = whole.is_none() && msg.peer_update.is_some();
+        if delta
+            || !msg.peer_patches.is_empty()
+            || !msg.online_change.is_empty()
+            || !msg.peer_seen_change.is_empty()
+        {
+            tracing::warn!(
+                delta,
+                peer_patches = msg.peer_patches.len(),
+                online_change = msg.online_change.len(),
+                peer_seen_change = msg.peer_seen_change.len(),
+                "ignoring a peer delta, peer patches or a liveness map: the peer tracker installs \
+                 only whole peer sets"
+            );
+        }
 
-        if msg.peer_update.is_none() && msg.peer_patches.is_empty() {
-            // No peer set or patch, so the peer expiries are unchanged — but the self node or the
-            // clock delta may have moved, so the peers are judged again if the clock moved, and
-            // the timer still has to be re-aimed.
+        let Some(whole) = whole else {
+            // No peer set, so the peer expiries are unchanged — but the self node or the clock
+            // delta may have moved, so the peers are judged again if the clock moved, and the
+            // timer still has to be re-aimed.
             let expired = if clock_moved {
                 self.reevaluate_expiry(now)
             } else {
@@ -1167,10 +1161,9 @@ impl PeerTracker {
                 self.peer_watch.send_replace(self.status_peers());
             }
 
-            // No peer set or patch this response. If a liveness delta or the moved clock still
-            // changed the netmap, publish the refreshed snapshot so watchers (and `GetStatus`)
-            // see the new online state and the newly expired peers.
-            if liveness_changed || !expired.is_empty() {
+            // No peer set this response. If the moved clock still changed the netmap, publish the
+            // refreshed snapshot so watchers (and `GetStatus`) see the newly expired peers.
+            if !expired.is_empty() {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
@@ -1183,42 +1176,13 @@ impl PeerTracker {
                     }))
                     .await
                 {
-                    tracing::error!(error = %e, "publishing liveness-only peer state update");
+                    tracing::error!(error = %e, "publishing expiry-only peer state update");
                 }
             }
             return;
-        }
+        };
 
-        // Apply the whole-node peer set (if any) FIRST, then the field-level patches on top —
-        // mirroring Go's `controlclient` order (`Peers*` then `PeersChangedPatch`). A response may
-        // carry either, both, or (with a liveness-only delta) neither. Merge the upsert/deletion sets
-        // so the published `PeerState` reflects every node touched by both passes; a node both
-        // upserted by the set and patched stays in `upserts` (the patch removes it from `deletions`).
-        let (mut upserts, mut deletions) = msg
-            .peer_update
-            .as_ref()
-            .map(|u| self.apply_peer_update(u, now))
-            .unwrap_or_default();
-
-        if !msg.peer_patches.is_empty() {
-            // The patched rows live in the peer db only; the next whole set restores the candidate.
-            self.candidate = None;
-            // `apply_peer_patch_set`, not `apply_peer_patches`: control can switch this node off
-            // the incremental path with the `disable-delta-updates` node attribute, in which case
-            // the same patches are applied as a full netmap update instead of as mutations.
-            let (patch_upserts, patch_deletions) =
-                self.apply_peer_patch_set(&msg.peer_patches, now);
-            // A patch can evict a node the set just upserted (TKA rejection after key rotation), or
-            // re-admit/patch one not in the set — reconcile so each id lands in exactly one set.
-            for id in &patch_upserts {
-                deletions.remove(id);
-            }
-            for id in &patch_deletions {
-                upserts.remove(id);
-            }
-            upserts.extend(patch_upserts);
-            deletions.extend(patch_deletions);
-        }
+        let (mut upserts, deletions) = self.apply_peer_update(whole, now);
 
         if clock_moved {
             // The peers this response did not restate, against the new offset.
@@ -1249,12 +1213,7 @@ impl PeerTracker {
 
         // The runner installs every map whole; one that changed no peer and carried no new self
         // node (whose attributes ride the snapshot) has no peer change for the bus.
-        if upserts.is_empty()
-            && deletions.is_empty()
-            && !liveness_changed
-            && msg.node.is_none()
-            && !first_map
-        {
+        if upserts.is_empty() && deletions.is_empty() && msg.node.is_none() && !first_map {
             return;
         }
 
@@ -1580,7 +1539,7 @@ impl PeerTracker {
     /// the peer db's `disco_key` (and its disco index) *is* the live lookup every direct-path
     /// consumer reads. The key is recorded in the peer's [`EndpointDisco`] TSMP slot — never on top
     /// of control's — and the peer db then carries whichever of the two is active, so the next
-    /// netmap cannot silently undo it ([`upsert_from_control`](Self::upsert_from_control)).
+    /// netmap cannot silently undo it ([`install`](Self::install)).
     ///
     /// The three refusals are Go's, in Go's order:
     ///
@@ -1731,8 +1690,7 @@ impl PeerTracker {
     /// Install an admitted row control sent ([`PeerDb::upsert_admitted`]), resolving its disco key
     /// against anything this peer has told us over TSMP first.
     ///
-    /// Every node built from control goes through here — `Full`, `Delta { upsert }`, and a
-    /// `PeersChangedPatch` — so the three cannot diverge on which of the two keys wins. This is the
+    /// Every row of a whole peer set goes through here, on the tracker's fields. This is the
     /// disco half of Go [`endpoint.updateFromNode`]: control's key is written through
     /// [`EndpointDisco::update_from_control`] **only when it differs from what control last said**
     /// (Go's `if discoKey != n.DiscoKey()` guard, which compares `keyFromControl()`, never the
@@ -1754,16 +1712,6 @@ impl PeerTracker {
     ///
     /// Disco state carries over only to a row the db keeps as the same endpoint
     /// ([`PeerDb::endpoint`]); any other row starts afresh, as Go's new endpoint does.
-    fn upsert_from_control(
-        &mut self,
-        row: ControlRow<'_>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Upsert {
-        let (db, discos) = (&mut self.peer_db, &mut self.endpoint_disco);
-        Self::install(db, discos, &mut self.expiry, row, now)
-    }
-
-    /// [`upsert_from_control`](Self::upsert_from_control), on the tracker's fields.
     fn install(
         peer_db: &mut PeerDb,
         endpoint_disco: &mut HashMap<PeerId, EndpointDisco>,
@@ -1857,15 +1805,17 @@ impl PeerTracker {
         self.endpoint_disco.retain(|id, _| peers.contains_key(id));
     }
 
-    /// Apply a single [`PeerUpdate`](ts_control::PeerUpdate) to the peer db, enforcing the
-    /// Tailnet-Lock peer-trust chokepoint ([`tka_admits`](Self::tka_admits)) at every upsert site.
+    /// Install a whole peer set ([`PeerUpdate`](ts_control::PeerUpdate) `Full` or `Rebuild`) in
+    /// the peer db, enforcing the Tailnet-Lock peer-trust chokepoint
+    /// ([`tka_keep_verdicts`](Self::tka_keep_verdicts)'s pass) over every row. A `Delta` is not a
+    /// whole set and changes nothing.
     ///
     /// This is the **single source of truth** for the peer-trust enforcement loop: the actor's
-    /// netmap [`handle`](Message::handle) calls it, and so do the TKA enforcement tests, so the two
-    /// real upsert sites (`Full` and `Delta { upsert }`) cannot diverge from what is tested.
+    /// netmap [`handle`](Message::handle) calls it, and so do the TKA enforcement tests, so the
+    /// install site cannot diverge from what is tested.
     ///
     /// `now` is the local wall clock the expiry pass in
-    /// [`upsert_from_control`](Self::upsert_from_control) judges against (after correction for
+    /// [`install`](Self::install) judges against (after correction for
     /// control's clock); it is threaded in rather than read per peer so one netmap is evaluated at
     /// one instant.
     ///
@@ -1890,146 +1840,85 @@ impl PeerTracker {
         let mut upserts = HashSet::default();
         let mut deletions = HashSet::default();
 
-        self.candidate = match peer_update {
-            ts_control::PeerUpdate::Full(rows) => Some(Candidate::Rows(Arc::new(rows.clone()))),
-            ts_control::PeerUpdate::Rebuild { all, .. } => Some(Candidate::Folded(all.clone())),
-            ts_control::PeerUpdate::Delta { upsert, remove } => self
-                .candidate
-                .take()
-                .map(|candidate| candidate.with_delta(upsert, remove)),
-        };
-
         // Every map's whole peer set gets the full admission: a session's opening `Full`, and a
         // continuing `Rebuild`'s whole set (design §2d.5), whose diff the other consumers read.
-        let whole: Option<Vec<&Node>> = match peer_update {
-            ts_control::PeerUpdate::Full(rows) => Some(rows.iter().collect()),
+        // A legacy delta is not a whole set and is never installed (`install_state_update`).
+        let rows: Vec<&Node> = match peer_update {
+            ts_control::PeerUpdate::Full(rows) => {
+                self.candidate = Some(Candidate::Rows(Arc::new(rows.clone())));
+                rows.iter().collect()
+            }
             ts_control::PeerUpdate::Rebuild { all, .. } => {
-                Some(all.values().map(AsRef::as_ref).collect())
+                self.candidate = Some(Candidate::Folded(all.clone()));
+                all.values().map(AsRef::as_ref).collect()
             }
-            ts_control::PeerUpdate::Delta { .. } => None,
+            ts_control::PeerUpdate::Delta { .. } => return Default::default(),
         };
-        match (whole, peer_update) {
-            (Some(rows), _) => {
-                tracing::trace!("full peer update");
+        tracing::trace!("full peer update");
 
-                // Borrow the authority ONCE for the whole batch and verify each peer EXACTLY once
-                // (Go runs `tkaFilterNetmapLocked` once over the assembled netmap; an earlier draft
-                // verified every peer twice — once for `retained_ids`, once in the upsert loop —
-                // doubling the ed25519 cost on the hot resync path). `tka_keep_verdicts` is that one
-                // pass — per-peer signature verdict AND the cross-peer rotation filter — and is
-                // shared verbatim with `tka_reevaluate_peer_db`, so the netmap path and the
-                // authority-install path cannot drift apart on what "admitted" means.
-                //
-                // The result is a per-NODE keep vector (not a stable_id set), which drives both the
-                // admitted set (`PeerDb::reconcile_full` evicts the rest) and the installs. Judging
-                // each node by its own verdict means a node whose signature fails is never admitted
-                // on the strength of a different node that happens to share its stable_id.
-                //
-                // Revocation evicts: a peer re-included with a now-invalid/missing signature under an
-                // active authority fails its verdict, so it is excluded from `retained_ids` and
-                // `retain` drops the stale (previously-admitted) entry. With no authority the snapshot
-                // is `None`, so every node passes — byte-for-byte the pre-TKA behavior (no regression).
-                // Expiry first, as Go flags the netmap before `tkaFilterNetmapLocked`: a peer whose
-                // key expired on our clock carries a broken key into the verdict, so it is not
-                // admitted under an active lock and its rotation details obsolete nothing
-                // (`expiry.go:100-135`, `tailnet-lock.go:189-246`; design §5.2, F2a-1).
-                let projected: Vec<ControlRow<'_>> = rows
-                    .iter()
-                    .map(|node| Self::project_expiry(&mut self.expiry, ControlRow::wire(node), now))
-                    .collect();
-                let node_refs = projected
-                    .iter()
-                    .map(ControlRow::view)
-                    .collect::<Vec<&Node>>();
-                let verdicts = self.tka_verdicts.verdicts(authority.as_ref(), &node_refs);
-                let keep = Self::keep_after_rotation(&node_refs, &verdicts);
-                // fail-CLOSED: a row rejected by tailnet lock or rotation-obsolete (above) is not
-                // admitted, so the stored row under its control ID leaves with the absent ones.
-                let admitted = projected
-                    .into_iter()
-                    .zip(keep)
-                    .filter_map(|(row, keep)| keep.then_some(row))
-                    .collect::<Vec<_>>();
+        // Borrow the authority ONCE for the whole batch and verify each peer EXACTLY once
+        // (Go runs `tkaFilterNetmapLocked` once over the assembled netmap; an earlier draft
+        // verified every peer twice — once for `retained_ids`, once in the upsert loop —
+        // doubling the ed25519 cost on the hot resync path). `tka_keep_verdicts` is that one
+        // pass — per-peer signature verdict AND the cross-peer rotation filter — and is
+        // shared verbatim with `tka_reevaluate_peer_db`, so the netmap path and the
+        // authority-install path cannot drift apart on what "admitted" means.
+        //
+        // The result is a per-NODE keep vector (not a stable_id set), which drives both the
+        // admitted set (`PeerDb::reconcile_full` evicts the rest) and the installs. Judging
+        // each node by its own verdict means a node whose signature fails is never admitted
+        // on the strength of a different node that happens to share its stable_id.
+        //
+        // Revocation evicts: a peer re-included with a now-invalid/missing signature under an
+        // active authority fails its verdict, so it is excluded from `retained_ids` and
+        // `retain` drops the stale (previously-admitted) entry. With no authority the snapshot
+        // is `None`, so every node passes — byte-for-byte the pre-TKA behavior (no regression).
+        // Expiry first, as Go flags the netmap before `tkaFilterNetmapLocked`: a peer whose
+        // key expired on our clock carries a broken key into the verdict, so it is not
+        // admitted under an active lock and its rotation details obsolete nothing
+        // (`expiry.go:100-135`, `tailnet-lock.go:189-246`; design §5.2, F2a-1).
+        let projected: Vec<ControlRow<'_>> = rows
+            .iter()
+            .map(|node| Self::project_expiry(&mut self.expiry, ControlRow::wire(node), now))
+            .collect();
+        let node_refs = projected
+            .iter()
+            .map(ControlRow::view)
+            .collect::<Vec<&Node>>();
+        let verdicts = self.tka_verdicts.verdicts(authority.as_ref(), &node_refs);
+        let keep = Self::keep_after_rotation(&node_refs, &verdicts);
+        // fail-CLOSED: a row rejected by tailnet lock or rotation-obsolete (above) is not
+        // admitted, so the stored row under its control ID leaves with the absent ones.
+        let admitted = projected
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(row, keep)| keep.then_some(row))
+            .collect::<Vec<_>>();
 
-                // Isolation diagnostic: an ACTIVE lock that authorized none of the offered peers
-                // leaves this node with no peers — surface it loudly so a self-lockout (vs an attack)
-                // is diagnosable. `authority.is_some()` means a real keyed lock (the empty-keyset
-                // brick-guard admits-all, so it never reaches here with zero retained).
-                if authority.is_some() && !rows.is_empty() && admitted.is_empty() {
-                    tracing::error!(
-                        offered = rows.len(),
-                        "TKA: active lock authorized ZERO of the offered peers; node is isolated \
-                         (verify the lock state, or disable tailnet lock to recover)"
-                    );
-                }
+        // Isolation diagnostic: an ACTIVE lock that authorized none of the offered peers
+        // leaves this node with no peers — surface it loudly so a self-lockout (vs an attack)
+        // is diagnosable. `authority.is_some()` means a real keyed lock (the empty-keyset
+        // brick-guard admits-all, so it never reaches here with zero retained).
+        if authority.is_some() && !rows.is_empty() && admitted.is_empty() {
+            tracing::error!(
+                offered = rows.len(),
+                "TKA: active lock authorized ZERO of the offered peers; node is isolated \
+                     (verify the lock state, or disable tailnet lock to recover)"
+            );
+        }
 
-                let (discos, expiry) = (&mut self.endpoint_disco, &mut self.expiry);
-                let (installed, absent) = self.peer_db.reconcile_full(admitted, |db, row| {
-                    Self::install(db, discos, expiry, row, now)
-                });
-                deletions.extend(absent);
-                for upsert in installed {
-                    deletions.extend(upsert.retired);
-                    // Every map is installed whole, so only a peer this update changed is an
-                    // upsert for the dataplane.
-                    if upsert.changed {
-                        upserts.insert(upsert.id);
-                    }
-                }
+        let (discos, expiry) = (&mut self.endpoint_disco, &mut self.expiry);
+        let (installed, absent) = self.peer_db.reconcile_full(admitted, |db, row| {
+            Self::install(db, discos, expiry, row, now)
+        });
+        deletions.extend(absent);
+        for upsert in installed {
+            deletions.extend(upsert.retired);
+            // Every map is installed whole, so only a peer this update changed is an
+            // upsert for the dataplane.
+            if upsert.changed {
+                upserts.insert(upsert.id);
             }
-
-            (None, ts_control::PeerUpdate::Delta { remove, upsert }) => {
-                tracing::trace!("delta peer update");
-
-                // DS1's overlap rule, shared with the fold and the cache: every removal before
-                // every upsert, so a peer the update both removes and upserts is kept, with the
-                // upserted row, in place (`ts_control::resolve_peer_overlap`).
-                for peer in ts_control::resolve_peer_overlap(
-                    remove.iter().copied(),
-                    upsert.iter().map(|node| node.id),
-                ) {
-                    let Some(id) = self.peer_db.remove_control(peer) else {
-                        // A benign, expected race: the peer may already be gone (dropped in a prior
-                        // `Full`, or fail-closed by TKA — whose now-"unknown" ids commonly reappear
-                        // in a trailing `peers_removed`). Go treats an unknown removal as a no-op;
-                        // log at debug, not error, to avoid false-alarm noise on a healthy node
-                        // (matches the unknown-node handling in `apply_peer_patches`).
-                        tracing::debug!(
-                            control_node_id = peer,
-                            "removed peer was unknown; ignoring"
-                        );
-                        continue;
-                    };
-
-                    deletions.insert(id);
-                }
-
-                for peer in upsert {
-                    if !self.tka_admits(peer) {
-                        // fail-CLOSED: do not upsert a peer rejected by tailnet lock. If the peer is
-                        // ALREADY in the db (a delta re-upserting an existing peer whose signature is
-                        // now invalid — e.g. revoked between syncs), evict the stale entry rather than
-                        // leaving an unverified peer admitted; Go re-filters the whole netmap each map
-                        // response, so a now-unsigned peer would not survive there either.
-                        // By control ID: a rejected upsert replaces the row control sent under it.
-                        if let Some(id) = self.peer_db.remove_control(peer.id) {
-                            tracing::warn!(
-                                stable_id = ?peer.stable_id,
-                                "TKA: delta re-upsert rejected; evicting now-unauthorized peer"
-                            );
-                            deletions.insert(id);
-                        }
-                        continue;
-                    }
-                    // DS1 keys rows by control id, as the fold and Go's map session do: the row
-                    // replaces the one stored under its id, which keeps its `PeerId` only while
-                    // the key control sent is the same (`PeerDb::upsert_admitted`).
-                    let upsert = self.upsert_from_control(ControlRow::wire(peer), now);
-                    deletions.extend(upsert.retired);
-                    upserts.insert(upsert.id);
-                }
-            }
-            (None, _) => {}
         }
 
         self.prune_endpoint_disco();
@@ -2042,7 +1931,7 @@ impl PeerTracker {
     /// lock's authority changed, or a peer's key expired. A peer the old verdicts kept out comes
     /// back when the new ones admit it (a row rejected under H that H' signs; a rotation's
     /// predecessor once its successor expires), and one they now reject leaves. `None` without a
-    /// retained set (before the first whole set, or after a patch), when the caller falls back to
+    /// retained set (before the first whole set), when the caller falls back to
     /// re-judging the installed peers alone.
     ///
     /// Also `None` once the control runner has left the candidate's epoch (a logout): the old
@@ -2159,7 +2048,7 @@ impl PeerTracker {
     /// Re-run the expiry pass over the peers **already in the peer db**, returning the [`PeerId`]s
     /// whose node changed (empty when nothing expired, the overwhelmingly common case).
     ///
-    /// The timer's counterpart to the pass [`upsert_from_control`](Self::upsert_from_control) runs
+    /// The timer's counterpart to the pass [`install`](Self::install) runs
     /// on the way in: that one catches a peer that was already expired when control handed it to
     /// us, this one catches a peer that expires while we sit on the same netmap.
     ///
@@ -2282,212 +2171,6 @@ impl PeerTracker {
                 tracing::debug!(error = %e, "peer tracker stopped before the expiry timer fired");
             }
         }));
-    }
-
-    /// Apply the response's `MapResponse.PeersChangedPatch` set, choosing the incremental path or
-    /// the fall-back-to-full one according to control's `disable-delta-updates` node attribute.
-    ///
-    /// This is the port of the first statement of Go `control/controlclient/map.go`'s
-    /// `tryHandleIncrementally` — `if ms.controlKnobs != nil &&
-    /// ms.controlKnobs.DisableDeltaUpdates.Load() { return false }` — and of what returning `false`
-    /// there means: the map session does not reject the response and does not drop the mutations it
-    /// carries, it declines the incremental arm so the full netmap rebuild handles the *same*
-    /// response. So a patch-only response under the attribute is still applied, as a full update.
-    ///
-    /// The attribute is read off the **self** node, which the netmap handler refreshes from this
-    /// very response before it gets here, so an attribute control granted on this response takes
-    /// effect on the response that granted it — the same timing the netmap cache's attribute read
-    /// has. No self node yet (nothing has carried one) reads as absent ⇒ the incremental path.
-    fn apply_peer_patch_set(
-        &mut self,
-        patches: &[ts_control::PeerChange],
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> (HashSet<PeerId>, HashSet<PeerId>) {
-        if self
-            .self_node
-            .as_ref()
-            .is_some_and(Node::delta_updates_disabled)
-        {
-            tracing::debug!(
-                n = patches.len(),
-                "control set disable-delta-updates; applying this response's peer patches as a \
-                 full netmap update"
-            );
-            return self.rebuild_netmap_with_patches(patches, now);
-        }
-
-        self.apply_peer_patches(patches, now)
-    }
-
-    /// The fall-back-to-full arm of [`apply_peer_patch_set`](Self::apply_peer_patch_set): fold the
-    /// patches in, then re-install the **whole** retained netmap rather than the patched nodes
-    /// alone.
-    ///
-    /// Go reaches the same place by a different route because its map session keeps its own peer
-    /// store: `HandleNonKeepAliveMapResponse` absorbs `PeersChangedPatch` into that store
-    /// (`updateStateFromResponse`) *before* it decides how to hand the result downstream, then —
-    /// when `tryHandleIncrementally` declines — rebuilds the netmap from the store (`ms.netmap()`,
-    /// which re-runs `flagExpiredPeers` over every peer) and installs it whole with
-    /// `UpdateFullNetmap`. Here the peer db *is* that store, so step one is the ordinary patch fold
-    /// and step two is re-installing every peer through the same control-sourced upsert path, which
-    /// is what re-runs the expiry pass over the whole netmap and puts every peer in the published
-    /// upsert set. Upstream names the cost itself — "lots of garbage & work downstream" — and it is
-    /// the point of the escape hatch, not a side effect of it.
-    ///
-    /// Nothing here evicts a peer the incremental path would have kept: the only trust gate is the
-    /// per-patched-node one the fold already runs. Re-verifying the *whole* db against tailnet lock
-    /// (Go's full arm re-runs `tkaFilterNetmapLocked`) is deliberately NOT done, because the nodes
-    /// in the db are this node's own copies rather than control's pristine ones — a peer this node
-    /// flagged expired carries a node key we broke ourselves, so its signature can no longer verify
-    /// and re-filtering would evict it. That is the same carve-out, for the same reason, that
-    /// [`tka_reevaluate_peer_db`](Self::tka_reevaluate_peer_db) already makes.
-    fn rebuild_netmap_with_patches(
-        &mut self,
-        patches: &[ts_control::PeerChange],
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> (HashSet<PeerId>, HashSet<PeerId>) {
-        let (mut upserts, deletions) = self.apply_peer_patches(patches, now);
-
-        // Re-install the netmap the fold above just produced, whole: the expiry pass again over
-        // every peer, then each surviving inactive disco key claimed again (a key nobody holds any
-        // more, whether a patch or that pass released it, comes back to a peer that still holds
-        // it), each peer an upsert.
-        upserts.extend(self.reevaluate_expiry(now));
-        for (&id, disco) in &self.endpoint_disco {
-            self.peer_db
-                .set_inactive_disco_key(id, disco.inactive_key());
-        }
-        upserts.extend(self.peer_db.peers().keys());
-
-        (upserts, deletions)
-    }
-
-    /// Apply field-level peer patches (`MapResponse.PeersChangedPatch`), returning the upserted /
-    /// deleted [`PeerId`]s. The incremental arm of
-    /// [`apply_peer_patch_set`](Self::apply_peer_patch_set), and the fold both arms share.
-    ///
-    /// This is a SEPARATE channel from [`apply_peer_update`](Self::apply_peer_update): Go's
-    /// `controlclient` applies the whole-node `Peers*` set first and then `PeersChangedPatch`, so a
-    /// response that carries both has the peer set applied first (by the caller) and these patches
-    /// applied second, on top of the freshly-synced nodes. A patch only mutates a peer already in the
-    /// netmap; an unknown node id is ignored (the wire contract — a patch never creates a node).
-    fn apply_peer_patches(
-        &mut self,
-        patches: &[ts_control::PeerChange],
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> (HashSet<PeerId>, HashSet<PeerId>) {
-        let mut upserts = HashSet::default();
-        let mut deletions = HashSet::default();
-
-        tracing::trace!(n = patches.len(), "peer patch update");
-
-        for patch in patches {
-            // Clone the current node, apply the present fields, and re-upsert through the same path
-            // as a delta so indexes/routes stay consistent.
-            let Some((id, mut row)) = self.peer_db.control_row(patch.id) else {
-                tracing::debug!(
-                    control_node_id = patch.id,
-                    "peer patch for unknown node; ignoring"
-                );
-                continue;
-            };
-
-            // The db entry carries the EFFECTIVE disco key, which may have been learned over TSMP,
-            // so restate what CONTROL last said before folding the patch in. Otherwise a patch that
-            // says nothing about the disco key would hand a TSMP-learned key back as if control had
-            // sent it, and `upsert_from_control` would write it into control's slot — losing the key
-            // control actually gave us, on a patch that never mentioned the disco key at all.
-            row.set_disco_key(self.control_disco_key(id));
-            // The field rules themselves (which patch fields are carried, and that each replaces
-            // the node's) live in `ts_control::PeerChange::apply_to`, which the netmap aggregate is
-            // tested against too. Key rotation swaps the node key and its TKA signature together, so
-            // the trust gate below verifies the new signature against the new key, never a
-            // mismatched pair. A node key in the patch is the row's new key control sent, so this
-            // node's own break of the old one no longer applies, and the expiry pass decides again
-            // against the (possibly also patched) expiry. Go gets this for free — it patches a
-            // pristine node and re-runs `flagExpiredPeers` over the result.
-            row.apply(patch);
-
-            // Re-run the tailnet-lock gate on the patched node: a patch that rotates the key must
-            // satisfy the active authority, exactly like a `Delta` upsert, or it would be a
-            // trust-enforcement bypass. fail-CLOSED — if the patched node is no longer admitted,
-            // evict it rather than keep the stale (now-unverified) entry.
-            if !self.tka_admits(row.view()) {
-                if let Some(id) = self.peer_db.remove_control(patch.id) {
-                    tracing::warn!(
-                        control_node_id = patch.id,
-                        "peer patch rejected by tailnet lock; evicting peer"
-                    );
-                    deletions.insert(id);
-                }
-                continue;
-            }
-
-            let upsert = self.upsert_from_control(row, now);
-            deletions.extend(upsert.retired);
-            upserts.insert(upsert.id);
-        }
-        // A later patch for the same node in this batch may have retired or evicted a row an
-        // earlier one upserted (Go applies them in order, `map.go:621`).
-        upserts.retain(|id| !deletions.contains(id));
-
-        self.prune_endpoint_disco();
-
-        (upserts, deletions)
-    }
-
-    /// Apply the standalone online/last-seen delta maps (`MapResponse.OnlineChange` /
-    /// `PeerSeenChange`, channels C/D) onto the retained netmap. Returns `true` if any node was
-    /// actually mutated (so the caller knows whether to re-publish).
-    ///
-    /// Mirrors Go `controlclient/map.go:updatePeersStateFromResponse` (the two channels are
-    /// semantically DISTINCT and must not be conflated):
-    /// - `OnlineChange` (channel C) is the sole driver of a peer's `online` flag (`mut.Online = v`).
-    /// - `PeerSeenChange` (channel D) is the sole driver of `last_seen`: `true ⇒ LastSeen = now`,
-    ///   `false ⇒ LastSeen = nil` (cleared). It NEVER touches `online` — "not seen recently" is not
-    ///   the same as "offline", which only `OnlineChange` asserts.
-    ///
-    /// Each entry is keyed by control node id and applies to a peer already in the netmap; an unknown
-    /// node id is ignored (these maps never create a node). `now` is the wall-clock timestamp for a
-    /// `PeerSeenChange: true` (Go uses `clock.Now()`); the caller passes it so this stays a pure
-    /// function of its inputs. Returns `true` if any node was actually mutated.
-    fn apply_liveness_changes(
-        &mut self,
-        online_change: &std::collections::BTreeMap<ts_control::NodeId, bool>,
-        peer_seen_change: &std::collections::BTreeMap<ts_control::NodeId, bool>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        let mut changed = false;
-
-        // Channel C — direct online flips (the only writer of `online`).
-        for (&node_id, &online) in online_change {
-            if let Some((id, existing)) = self.peer_db.get(&node_id)
-                && existing.online != Some(online)
-            {
-                let edit = |node: &mut Node| node.online = Some(online);
-                changed |= self
-                    .peer_db
-                    .update_view(id, edit)
-                    .is_some_and(|e| e.changed);
-            }
-        }
-
-        // Channel D — peer-seen flips (the only writer of `last_seen`; never touches `online`).
-        // `true` ⇒ last-seen is now; `false` ⇒ last-seen cleared (Go map.go:820-830).
-        for (&node_id, &seen) in peer_seen_change {
-            let new_last_seen = if seen { Some(now) } else { None };
-            if let Some((id, existing)) = self.peer_db.get(&node_id)
-                && existing.last_seen != new_last_seen
-            {
-                let edit = |node: &mut Node| node.last_seen = new_last_seen;
-                changed |= self
-                    .peer_db
-                    .update_view(id, edit)
-                    .is_some_and(|e| e.changed);
-            }
-        }
-
-        changed
     }
 
     /// The stable ids of `peers` this tracker installs from one full map under `authority`: the
@@ -2875,46 +2558,9 @@ pub(crate) mod tka_tests {
     // ---------------------------------------------------------------------------------------------
     // Tests that drive REAL `PeerUpdate`s through the shared handler body
     // ([`PeerTracker::apply_peer_update`], the single source of truth the actor's netmap `handle`
-    // also calls), so the two real upsert sites (`Full` and `Delta { upsert }`) are exercised via
-    // the actual enforcement path — not by hand-mirroring `if !tka_admits { continue }`.
+    // also calls), so the install site is exercised via the actual enforcement path — not by
+    // hand-mirroring `if !tka_admits { continue }`.
     // ---------------------------------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn tka_active_delta_upsert_rejects_unauthorized() {
-        // Drive a real `Delta { upsert }` whose peer carries no signature. The Delta upsert site
-        // must reject it under an active authority ⇒ not present in peer_db after the handler runs.
-        let (authority, _sig) = authority_and_valid_sig();
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
-
-        let unsigned = peer_node("unsigned", NODE_KEY_BYTES, vec![]);
-        let update = ts_control::PeerUpdate::Delta {
-            upsert: vec![unsigned.clone()],
-            remove: Vec::new(),
-        };
-
-        tracker.apply_peer_update(&update, local_now());
-
-        assert_eq!(tracker.peer_db.peers().len(), 0);
-        assert!(tracker.peer_db.get(&unsigned.node_key).is_none());
-    }
-
-    #[tokio::test]
-    async fn tka_active_delta_upsert_admits_authorized() {
-        // Drive a real `Delta { upsert }` with a correctly-signed peer ⇒ present in peer_db.
-        let (authority, sig) = authority_and_valid_sig();
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
-
-        let good = peer_node("good", NODE_KEY_BYTES, sig);
-        let update = ts_control::PeerUpdate::Delta {
-            upsert: vec![good.clone()],
-            remove: Vec::new(),
-        };
-
-        tracker.apply_peer_update(&update, local_now());
-
-        assert_eq!(tracker.peer_db.peers().len(), 1);
-        assert!(tracker.peer_db.get(&good.node_key).is_some());
-    }
 
     #[tokio::test]
     async fn tka_active_full_admits_only_authorized_in_mixed_batch() {
@@ -3659,7 +3305,8 @@ pub(crate) mod tka_tests {
                 "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#,
         )
         .await;
-        install(r#"{"PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#).await;
+        install(r#"{"Peers": [{"ID": 2, "StableID": "peer-2"}, {"ID": 3, "StableID": "peer-3"}]}"#)
+            .await;
         assert_eq!(await_peer_count(&tracker, 2).await.len(), 2);
         assert!(
             !cache.path().exists(),
@@ -5026,7 +4673,7 @@ pub(crate) mod tka_tests {
             &ts_control::PeerUpdate::Full(vec![signed.clone()]),
             local_now(),
         );
-        assert!(tracker.peer_db.get(&signed.stable_id).is_some());
+        let (signed_id, _) = tracker.peer_db.get(&signed.stable_id).expect("admitted");
 
         let unsigned = peer_node("p", [10u8; 32], Vec::new());
         let all: ts_control::PeerMap = Arc::new(
@@ -5034,7 +4681,7 @@ pub(crate) mod tka_tests {
                 .into_iter()
                 .collect(),
         );
-        tracker.apply_peer_update(
+        let published = tracker.apply_peer_update(
             &ts_control::PeerUpdate::Rebuild {
                 upsert: vec![unsigned.clone()],
                 remove: Vec::new(),
@@ -5046,46 +4693,40 @@ pub(crate) mod tka_tests {
             tracker.peer_db.get(&signed.stable_id).is_none(),
             "the rejected replacement evicts the installed row"
         );
+        assert_eq!(
+            published,
+            (HashSet::new(), [signed_id].into()),
+            "published as one deletion and no upsert"
+        );
 
         let mut moved = signed.clone();
         moved.id = 77;
-        let (_, removed) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
+        let all: ts_control::PeerMap =
+            Arc::new([(moved.id, Arc::new(moved.clone()))].into_iter().collect());
+        let (upserts, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Rebuild {
                 upsert: vec![moved.clone()],
                 remove: vec![signed.id],
+                all,
             },
             local_now(),
         );
-        let (peer_id, installed) = tracker.peer_db.get(&moved.stable_id).expect("installed");
+        let (moved_id, installed) = tracker.peer_db.get(&moved.stable_id).expect("installed");
         assert_eq!(installed.id, 77, "the new control id");
+        assert_eq!(upserts, [moved_id].into());
         assert!(
             removed.is_empty(),
             "nothing installed was under the old id any more"
         );
-
-        // A delta that removes and restates the same node keeps it, in place (DS1's rule,
-        // `ts_control::resolve_peer_overlap`): the same peer id, so its tunnel session stays.
-        let mut restated = moved.clone();
-        restated.hostname = "restated".into();
-        let (_, removed) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![restated.clone()],
-                remove: vec![restated.id],
-            },
-            local_now(),
-        );
-        let (kept_id, kept) = tracker.peer_db.get(&restated.stable_id).expect("kept");
-        assert_eq!((kept_id, kept.hostname.as_str()), (peer_id, "restated"));
-        assert!(removed.is_empty(), "the overlap removes nothing");
     }
 
-    /// Review 88 R2-H4 (DS1 through the tracker, design §2d.5): a legacy delta that removes control
-    /// id 2 and restates it as a different stable identity replaces the installed row, as the fold
-    /// keys rows by control id. Accepted, the new identity is the only row under id 2; rejected by
-    /// the lock, neither is installed. Before the fix the overlap dropped the removal and the old
-    /// identity stayed installed beside (or instead of) the replacement.
+    /// Review 88 R2-H4 (DS1 through the tracker, design §2d.5), on the whole set the control
+    /// runner sends: control id 2 restated as a different stable identity replaces the installed
+    /// row, as the fold keys rows by control id. Accepted, the new identity is the only row under
+    /// id 2; rejected by the lock, neither is installed, and the old identity's key and id claims
+    /// leave with it.
     #[tokio::test]
-    async fn an_overlap_with_a_new_stable_identity_replaces_the_old_row() {
+    async fn a_whole_set_with_a_new_stable_identity_replaces_the_old_row() {
         use ed25519_dalek::SigningKey;
         use ts_tka::NodeKeySignature;
 
@@ -5112,16 +4753,28 @@ pub(crate) mod tka_tests {
                 local_now(),
             );
             let (old_id, _) = tracker.peer_db.get(&old.stable_id).expect("A installed");
-            let (_, removed) = tracker.apply_peer_update(
-                &ts_control::PeerUpdate::Delta {
+            let all: ts_control::PeerMap =
+                Arc::new([(2, Arc::new(replacement.clone()))].into_iter().collect());
+            let (upserts, removed) = tracker.apply_peer_update(
+                &ts_control::PeerUpdate::Rebuild {
                     upsert: vec![replacement.clone()],
-                    remove: vec![2],
+                    remove: Vec::new(),
+                    all,
                 },
                 local_now(),
             );
             assert!(
-                tracker.peer_db.get(&old.stable_id).is_none() && removed.contains(&old_id),
+                tracker.peer_db.get(&old.stable_id).is_none(),
                 "the displaced identity leaves (admitted: {admitted})"
+            );
+            let new_id = tracker
+                .peer_db
+                .get(&replacement.stable_id)
+                .map(|(id, _)| id);
+            assert_eq!(
+                (upserts, removed),
+                (new_id.into_iter().collect(), [old_id].into()),
+                "published as the old peer's deletion and the new peer's upsert, if admitted"
             );
             assert!(tracker.peer_db.get(&old.node_key).is_none());
             assert_eq!(
@@ -5135,84 +4788,98 @@ pub(crate) mod tka_tests {
             );
             assert_eq!(tracker.peer_db.peers().len(), usize::from(admitted));
         }
-
-        // The same delta without the explicit removal replaces the row too.
-        let (mut tracker, _tka_tx) =
-            PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![old.clone()]),
-            local_now(),
-        );
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![accepted.clone()],
-                remove: Vec::new(),
-            },
-            local_now(),
-        );
-        assert!(tracker.peer_db.get(&old.stable_id).is_none());
-        assert_eq!(tracker.peer_db.peers().len(), 1);
     }
 
-    /// Review 88 M4 and R2-H4: a live peer moves to a new control id under the same stable
-    /// identity. With the old id removed in the same delta, the old row and every index entry it
-    /// held leave and the new id is the only one. Without the removal both control ids stay, as in
-    /// Go's map session (`ms.peers` keyed by node ID): the new id is a new peer with its own
-    /// `PeerId`, and the old row stays until control removes it.
+    /// The lock gate on a whole set, for a row that keeps its control ID and node key but comes
+    /// back unsigned under a new stable ID: the installed row is evicted, published as exactly
+    /// its deletion, and nothing answers for the key.
     #[tokio::test]
-    async fn a_live_peer_moving_to_a_new_control_id_keeps_one_row() {
-        let live = peer_node("p", [9u8; 32], Vec::new());
-        let mut moved = live.clone();
-        moved.id = 77;
-
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![live.clone()]),
+    async fn a_whole_set_restating_a_key_unsigned_under_a_new_stable_id_evicts_it() {
+        let (authority, sig) = authority_and_valid_sig();
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
+        let good = peer_node("good", NODE_KEY_BYTES, sig);
+        let (upserts, _) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![good.clone()]),
             local_now(),
         );
-        let (live_id, _) = tracker.peer_db.get(&live.stable_id).unwrap();
-        let (upserts, removed) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![moved.clone()],
-                remove: vec![live.id],
+        let admitted = tracker.peer_db.has(&good.id).expect("admitted");
+        assert_eq!(upserts, [admitted].into());
+
+        let renamed = peer_node("renamed", NODE_KEY_BYTES, vec![]);
+        let all: ts_control::PeerMap = Arc::new(
+            [(renamed.id, Arc::new(renamed.clone()))]
+                .into_iter()
+                .collect(),
+        );
+        let published = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Rebuild {
+                upsert: vec![renamed],
+                remove: Vec::new(),
+                all,
             },
             local_now(),
         );
-        let (moved_id, installed) = tracker.peer_db.get(&moved.stable_id).expect("installed");
-        assert_eq!(installed.id, 77);
-        assert!(removed.contains(&live_id) && upserts.contains(&moved_id));
-        assert!(
-            tracker.peer_db.get(&live.id).is_none(),
-            "id 1 no longer resolves"
-        );
-        assert_eq!(tracker.peer_db.get(&77).map(|(id, _)| id), Some(moved_id));
-        assert_eq!(
-            tracker.peer_db.get(&moved.node_key).map(|(id, _)| id),
-            Some(moved_id)
-        );
-        assert_eq!(tracker.peer_db.peers().len(), 1);
+        assert_eq!(published, (HashSet::new(), [admitted].into()));
+        assert!(tracker.peer_db.get(&good.node_key).is_none());
+        assert!(tracker.peer_db.peers().is_empty());
+    }
 
+    /// Review 88 M4 and R2-H4, on a whole set: control keeps a live peer under its control ID and
+    /// also sends it under a second one, same stable ID and node key (the fold keys rows by control
+    /// ID, so a `Rebuild` can carry both, as Go's map session keys `ms.peers` by node ID). Both
+    /// rows stay, each with its own `PeerId`; the old ID still resolves to its original peer.
+    /// The shared node key goes to the higher control ID, as in Go's WireGuard config (#748,
+    /// `node_backend.go:785-786`): the key lookup answers with it, and the dataplane withholds the
+    /// lower one.
+    #[tokio::test]
+    async fn a_whole_set_keeping_both_control_ids_keeps_both_rows() {
+        let live = peer_node("p", [9u8; 32], Vec::new());
+        let moved = Node {
+            id: 77,
+            ..live.clone()
+        };
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         tracker.apply_peer_update(
             &ts_control::PeerUpdate::Full(vec![live.clone()]),
             local_now(),
         );
         let (live_id, _) = tracker.peer_db.get(&live.stable_id).unwrap();
-        let (_, removed) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
+
+        let all: ts_control::PeerMap = Arc::new(
+            [
+                (live.id, Arc::new(live.clone())),
+                (moved.id, Arc::new(moved.clone())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let (upserts, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Rebuild {
                 upsert: vec![moved.clone()],
                 remove: Vec::new(),
+                all,
             },
             local_now(),
         );
-        assert!(removed.is_empty());
         let (moved_id, _) = tracker.peer_db.get(&77).expect("the new id is installed");
         assert_ne!(moved_id, live_id, "a new control id is a new peer");
+        assert_eq!((upserts, removed), ([moved_id].into(), HashSet::new()));
         assert_eq!(
             tracker.peer_db.get(&live.id).map(|(id, _)| id),
-            Some(live_id)
+            Some(live_id),
+            "the old control id still resolves to its peer"
         );
         assert_eq!(tracker.peer_db.peers().len(), 2);
+        assert_eq!(
+            tracker.peer_db.get(&live.node_key).map(|(id, _)| id),
+            Some(moved_id),
+            "the key lookup follows the higher control id"
+        );
+        assert_eq!(
+            crate::dataplane::contested_rows(&tracker.peer_db),
+            [live_id].into(),
+            "the dataplane withholds the lower control id"
+        );
     }
 
     /// The empty-trusted-key-state brick-guard: an authority with no keys must NOT drop the whole
@@ -5291,83 +4958,6 @@ pub(crate) mod tka_tests {
         assert!(tracker.peer_db.get(&peer.node_key).is_none());
     }
 
-    /// Bus-enable analogue for `Delta`: enforcement engaged via the watch cell must also gate a
-    /// `Delta { upsert }` (not only `Full`). Closes the "authority arrived over the transport AND the
-    /// next update is a Delta" combination.
-    #[tokio::test]
-    async fn tka_watch_enable_enforces_delta_upsert() {
-        let (authority, sig) = authority_and_valid_sig();
-        let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), None);
-        tka_tx.send_replace(Some(Arc::new(authority)));
-
-        let good = peer_node("good", NODE_KEY_BYTES, sig);
-        // Its own control id: one delta's rows are keyed by control id (DS1, review 88 R2-H4).
-        let mut unsigned = peer_node("unsigned", [8u8; 32], vec![]);
-        unsigned.id = 2;
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                remove: vec![],
-                upsert: vec![good.clone(), unsigned.clone()],
-            },
-            local_now(),
-        );
-        assert!(tracker.peer_db.get(&good.node_key).is_some());
-        assert!(
-            tracker.peer_db.get(&unsigned.node_key).is_none(),
-            "delta upsert under an active lock must drop the unsigned peer"
-        );
-    }
-
-    /// A `Delta` re-upsert of an ALREADY-ADMITTED peer whose signature is now invalid must EVICT the
-    /// stale entry (revocation-via-delta), not leave it admitted. Go re-filters the whole netmap each
-    /// response, so a now-unsigned peer would not survive there either.
-    #[tokio::test]
-    async fn tka_delta_reupsert_with_invalid_sig_evicts_existing() {
-        let (authority, sig) = authority_and_valid_sig();
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
-
-        // Admit the signed peer.
-        let good = peer_node("good", NODE_KEY_BYTES, sig.clone());
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![good.clone()]),
-            local_now(),
-        );
-        assert!(tracker.peer_db.get(&good.node_key).is_some());
-
-        // Re-upsert the SAME stable_id (now with no signature) via a delta ⇒ evicted, not retained.
-        let revoked = peer_node("good", NODE_KEY_BYTES, vec![]);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                remove: vec![],
-                upsert: vec![revoked],
-            },
-            local_now(),
-        );
-        assert!(
-            tracker.peer_db.get(&good.node_key).is_none(),
-            "a delta re-upsert that fails the lock must evict the previously-admitted peer"
-        );
-
-        // The same with a new stable ID under the same control ID and key: the stored row is
-        // evicted, and its deletion reported.
-        let (upserts, _) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![good.clone()]),
-            local_now(),
-        );
-        let admitted = tracker.peer_db.has(&good.id).expect("admitted again");
-        assert_eq!(upserts, [admitted].into());
-        let renamed = peer_node("renamed", NODE_KEY_BYTES, vec![]);
-        let (upserts, deletions) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                remove: vec![],
-                upsert: vec![renamed],
-            },
-            local_now(),
-        );
-        assert_eq!((upserts, deletions), (HashSet::new(), [admitted].into()));
-        assert!(tracker.peer_db.get(&good.node_key).is_none());
-    }
-
     #[tokio::test]
     async fn tka_full_resync_revocation_behavior() {
         // Revocation-on-resync: admit a peer, then re-include the SAME stable_id in a `Full` with a
@@ -5431,130 +5021,6 @@ pub(crate) mod tka_tests {
         assert!(tracker.peer_db.get(&resynced.node_key).is_some());
     }
 
-    /// A `Patch` for a peer already in the netmap merges only the fields it carries — here new UDP
-    /// endpoints and a new home DERP — leaving the rest of the node intact. This is the fix for
-    /// dropped `peers_changed_patch`: without it the netmap keeps stale endpoints and the peer can
-    /// never re-handshake after it moves.
-    #[tokio::test]
-    async fn patch_merges_endpoints_and_derp_into_existing_peer() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-
-        // Seed a peer (id == 1, per `peer_node`) with no endpoints / no DERP.
-        let peer = peer_node("mover", [1u8; 32], vec![]);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![peer.clone()]),
-            local_now(),
-        );
-        let (_pid, before) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert!(before.underlay_addresses.is_empty());
-        assert!(before.derp_region.is_none());
-
-        // Patch in fresh reachability (the idle-peer-reconnect case).
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(5).unwrap())),
-            cap: None,
-            cap_map: None,
-            underlay_addresses: Some(vec![new_ep]),
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        let (upserts, deletions) =
-            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-
-        assert_eq!(upserts.len(), 1);
-        assert_eq!(deletions.len(), 0);
-        // Same peer, now carrying the patched endpoint + DERP; node key untouched.
-        assert_eq!(tracker.peer_db.peers().len(), 1);
-        let (_pid, after) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(after.underlay_addresses, vec![new_ep]);
-        assert_eq!(
-            after.derp_region,
-            Some(ts_derp::RegionId(core::num::NonZeroU32::new(5).unwrap()))
-        );
-        assert_eq!(after.node_key, peer.node_key);
-    }
-
-    /// Regression for `tsr-5u0`: when a whole-node set (`Delta`/`Full`) and a patch co-occur in one
-    /// response, the patch is applied *on top of* the node the set just upserted — mirroring the
-    /// handler's apply-order (peer set first, then `peer_patches`). Before the fix the patch shared
-    /// the single `peer_update` slot and the co-occurring set silently dropped it, so a peer brought
-    /// in by the delta kept stale (empty) reachability.
-    #[tokio::test]
-    async fn patch_applies_on_top_of_co_occurring_delta() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-
-        // The whole-node delta upserts a brand-new peer (id == 1) with no reachability.
-        let peer = peer_node("mover", [1u8; 32], vec![]);
-        let (set_upserts, _) = tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![peer.clone()],
-                remove: vec![],
-            },
-            local_now(),
-        );
-        assert_eq!(set_upserts.len(), 1, "delta upserts the new peer");
-
-        // The patch from the SAME response then sets that peer's endpoints + DERP. This is exactly
-        // the consumer order the handler runs (apply_peer_update then apply_peer_patches).
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(7).unwrap())),
-            cap: None,
-            cap_map: None,
-            underlay_addresses: Some(vec![new_ep]),
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        let (patch_upserts, patch_deletions) =
-            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-
-        assert_eq!(
-            patch_upserts.len(),
-            1,
-            "patch re-upserts the just-added peer"
-        );
-        assert_eq!(patch_deletions.len(), 0);
-        // The peer added by the delta now carries the patched reachability — the patch was NOT lost.
-        let (_pid, after) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(after.underlay_addresses, vec![new_ep]);
-        assert_eq!(
-            after.derp_region,
-            Some(ts_derp::RegionId(core::num::NonZeroU32::new(7).unwrap()))
-        );
-    }
-
-    /// The node attribute by which control switches this node off the incremental netmap path
-    /// (Go `tailcfg/nodecap`'s `DisableDeltaUpdates`).
-    const DISABLE_DELTA_UPDATES: &str = "disable-delta-updates";
-
-    /// A second peer, distinct from `peer_node`'s single node in every indexed field: control node
-    /// id, stable id, node key and tailnet addresses. Used as the peer NO patch names, so a test can
-    /// tell "only the patched node was installed" from "the whole netmap was installed".
-    fn other_peer_node(stable_id: &str) -> Node {
-        let mut node = peer_node(stable_id, [2u8; 32], vec![]);
-        node.id = 2;
-        node.addresses = vec![
-            "100.64.0.2/32".parse().unwrap(),
-            "fd7a:115c:a1e0::2/128".parse().unwrap(),
-        ];
-        node.tailnet_address = TailnetAddress {
-            ipv4: "100.64.0.2/32".parse().unwrap(),
-            ipv6: "fd7a:115c:a1e0::2/128".parse().unwrap(),
-        };
-        node
-    }
-
     /// A self node carrying `attrs` in its capability map — the channel control uses to set node
     /// attributes, and the one `Node::delta_updates_disabled` reads.
     fn self_node_with(attrs: &[&str]) -> Node {
@@ -5563,205 +5029,6 @@ pub(crate) mod tka_tests {
             node.cap_map.insert((*attr).to_string(), vec![]);
         }
         node
-    }
-
-    /// A reachability patch (new UDP endpoint) for the peer with control node id `id`.
-    fn endpoint_patch(
-        id: ts_control::NodeId,
-        endpoint: std::net::SocketAddr,
-    ) -> ts_control::PeerChange {
-        ts_control::PeerChange {
-            id,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: Some(vec![endpoint]),
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        }
-    }
-
-    /// The positive assertion the escape hatch is measured against: with `disable-delta-updates`
-    /// ABSENT the patch path is exactly what it was — the patched peer is re-installed and reported,
-    /// and a peer no patch names is left alone. This is the default and the overwhelmingly common
-    /// case, so it is the one that must not move.
-    #[tokio::test]
-    async fn a_patch_without_the_attribute_installs_only_the_patched_peer() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![
-                peer_node("a", [1u8; 32], vec![]),
-                other_peer_node("b"),
-            ]),
-            local_now(),
-        );
-        // A self node with no attributes at all: control has said nothing about delta updates.
-        tracker.self_node = Some(self_node_with(&[]));
-
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        let patch = endpoint_patch(1, new_ep);
-        let (upserts, deletions) =
-            tracker.apply_peer_patch_set(std::slice::from_ref(&patch), local_now());
-
-        assert!(deletions.is_empty());
-        assert_eq!(
-            upserts.len(),
-            1,
-            "the incremental path installs the patch's mutation, not the whole netmap"
-        );
-        let (patched_id, patched) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(patched.underlay_addresses, vec![new_ep]);
-        assert!(upserts.contains(&patched_id));
-        let (unpatched_id, unpatched) = tracker.peer_db.get(&(2 as ts_control::NodeId)).unwrap();
-        assert!(
-            unpatched.underlay_addresses.is_empty(),
-            "a peer no patch names keeps its own reachability"
-        );
-        assert!(
-            !upserts.contains(&unpatched_id),
-            "and is not reported as installed by the delta path"
-        );
-    }
-
-    /// Control's escape hatch: with `disable-delta-updates` set, a response carrying ONLY
-    /// `PeersChangedPatch` is still applied — as a full netmap update. The attribute declines the
-    /// incremental arm, exactly as Go's `tryHandleIncrementally` returning `false` does; it neither
-    /// rejects the response nor drops the patches, so asserting the patch is *ignored* here would
-    /// pin the opposite of upstream's behaviour.
-    #[tokio::test]
-    async fn disable_delta_updates_applies_a_patch_only_response_as_a_full_update() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![
-                peer_node("a", [1u8; 32], vec![]),
-                other_peer_node("b"),
-            ]),
-            local_now(),
-        );
-        tracker.self_node = Some(self_node_with(&[DISABLE_DELTA_UPDATES]));
-
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        let patch = endpoint_patch(1, new_ep);
-        let (upserts, deletions) =
-            tracker.apply_peer_patch_set(std::slice::from_ref(&patch), local_now());
-
-        assert!(deletions.is_empty(), "the fall-back never drops a peer");
-        // Applied, not dropped: the patched field is in the netmap.
-        let (patched_id, patched) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(
-            patched.underlay_addresses,
-            vec![new_ep],
-            "the patch is still applied under the attribute"
-        );
-        // And applied as a FULL update: every retained peer is re-installed and reported, not just
-        // the one the patch named.
-        assert_eq!(tracker.peer_db.peers().len(), 2, "no peer is evicted");
-        let (unpatched_id, unpatched) = tracker.peer_db.get(&(2 as ts_control::NodeId)).unwrap();
-        assert_eq!(
-            upserts,
-            HashSet::from_iter([patched_id, unpatched_id]),
-            "the full arm installs the whole netmap, not the patch's mutation"
-        );
-        assert!(
-            unpatched.underlay_addresses.is_empty(),
-            "re-installing a peer no patch named does not invent state for it"
-        );
-    }
-
-    /// Under the attribute the `Peers*`-then-patch order the module documents is unchanged: the
-    /// whole-node set is applied first (by the caller) and the patch lands on top of the node that
-    /// set just upserted, rather than the patch being overwritten by the netmap re-install.
-    #[tokio::test]
-    async fn disable_delta_updates_keeps_the_peer_set_then_patch_ordering() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        tracker.self_node = Some(self_node_with(&[DISABLE_DELTA_UPDATES]));
-
-        // The whole-node delta from this response brings in a peer with no reachability...
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![peer_node("mover", [1u8; 32], vec![])],
-                remove: vec![],
-            },
-            local_now(),
-        );
-
-        // ...and the patch from the SAME response then sets its endpoints, second.
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        let patch = endpoint_patch(1, new_ep);
-        let (upserts, _deletions) =
-            tracker.apply_peer_patch_set(std::slice::from_ref(&patch), local_now());
-
-        assert_eq!(upserts.len(), 1, "one peer in the netmap, so one installed");
-        let (_pid, after) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(
-            after.underlay_addresses,
-            vec![new_ep],
-            "the patch is applied on top of the peer set, not lost to the re-install"
-        );
-    }
-
-    /// End-to-end through the LIVE actor, which is the only thing that proves the read is wired to
-    /// the right node and the right response: control grants `disable-delta-updates` on the self
-    /// node of the very response that carries the patches, and the patches must still land. A
-    /// self-node attribute read from the wrong place (or one response late) would silently leave
-    /// this node on the incremental path control just asked it to leave.
-    #[tokio::test]
-    async fn disable_delta_updates_takes_effect_on_the_response_that_grants_it() {
-        use kameo::actor::Spawn as _;
-
-        let env = test_env();
-        let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((
-            env.clone(),
-            tka_rx,
-            tokio::sync::watch::channel(None).1,
-            crate::peer_tracker::tka_tests::no_logout(),
-        ));
-
-        // Await one reply first so `on_start` (which subscribes the actor to the bus) has run.
-        assert!(
-            tracker
-                .ask(AllPeers)
-                .await
-                .expect("peer tracker started")
-                .is_empty()
-        );
-
-        env.publish(Arc::new(netmap_with_peers(vec![
-            peer_node("a", [1u8; 32], vec![]),
-            other_peer_node("b"),
-        ])))
-        .await
-        .expect("publish netmap");
-        await_peer_count(&tracker, 2).await;
-
-        // One response: the self node granting the attribute, and nothing but `PeersChangedPatch`.
-        let new_ep: std::net::SocketAddr = "203.0.113.7:41641".parse().unwrap();
-        env.publish(Arc::new(ts_control::StateUpdate {
-            node: Some(self_node_with(&[DISABLE_DELTA_UPDATES])),
-            peer_update: None,
-            peer_patches: vec![endpoint_patch(1, new_ep)],
-            ..netmap_with_peers(Vec::new())
-        }))
-        .await
-        .expect("publish the patch-only response");
-
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let peers = tracker.ask(AllPeers).await.expect("peer tracker is alive");
-                if peers.iter().any(|p| p.underlay_addresses == vec![new_ep]) {
-                    return peers;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        let peers = settled.expect("the patch-only response is applied under the attribute");
-        assert_eq!(peers.len(), 2, "the fall-back to full evicts nobody");
     }
 
     /// The node attribute by which control tells this node to stop heartbeating its peers (Go
@@ -5866,308 +5133,6 @@ pub(crate) mod tka_tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("the tap never saw {want} published peer snapshot(s)");
-    }
-
-    /// A `Patch` whose node id is not in the current netmap is ignored (the wire contract: a patch
-    /// never creates a node). No upsert, no deletion, peer set unchanged.
-    #[tokio::test]
-    async fn patch_for_unknown_node_is_ignored() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let known = peer_node("known", [1u8; 32], vec![]); // id == 1
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![known]), local_now());
-
-        let patch = ts_control::PeerChange {
-            id: 999, // not in the netmap
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: Some(vec!["198.51.100.9:1".parse().unwrap()]),
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        let (upserts, deletions) =
-            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-
-        assert_eq!(upserts.len(), 0);
-        assert_eq!(deletions.len(), 0);
-        assert_eq!(tracker.peer_db.peers().len(), 1);
-        assert!(tracker.peer_db.get(&(999 as ts_control::NodeId)).is_none());
-    }
-
-    /// An expiry-only `Patch` updates `node_key_expiry` on the matching peer (Go
-    /// `PeerChange.KeyExpiry`), rather than being silently dropped until the next full resync.
-    #[tokio::test]
-    async fn patch_updates_node_key_expiry() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let peer = peer_node("expiring", [1u8; 32], vec![]); // id == 1, node_key_expiry: None
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
-
-        let expiry = "2027-01-01T00:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .unwrap();
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: Some(expiry),
-            online: None,
-            last_seen: None,
-        };
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-
-        let (_pid, after) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-        assert_eq!(after.node_key_expiry, Some(expiry));
-    }
-
-    /// `PeersChangedPatch` Cap semantics end to end (Go `control/controlclient/map.go`,
-    /// `if pc.Cap != 0 { mut.Cap = pc.Cap }`; Go has no dedicated test). Wire patches go through
-    /// the same decode path as the map poll: an absent, zero or null `Cap` leaves the peer's
-    /// version alone, and any non-zero one (the undefined 1 included) replaces it. A whole node without `Cap` is a different thing: it
-    /// replaces the peer, so its version becomes zero, whether it arrives in a full peer list or
-    /// as a `PeersChanged` delta upsert.
-    #[tokio::test]
-    async fn patch_cap_absent_or_zero_keeps_version_and_nonzero_replaces_it() {
-        use ts_capabilityversion::CapabilityVersion;
-
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let mut peer = peer_node("versioned", [1u8; 32], vec![]); // id == 1
-        peer.cap = CapabilityVersion::V130;
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![peer.clone()]),
-            local_now(),
-        );
-
-        let cap_of = |tracker: &PeerTracker| {
-            tracker
-                .peer_db
-                .get(&(1 as ts_control::NodeId))
-                .unwrap()
-                .1
-                .cap
-        };
-        let wire_patch = |json: &str| {
-            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
-            ts_control::PeerChange::from(&wire)
-        };
-
-        for no_change in [
-            r#"{"NodeID": 1}"#,
-            r#"{"NodeID": 1, "Cap": 0}"#,
-            r#"{"NodeID": 1, "Cap": null}"#,
-        ] {
-            let patch = wire_patch(no_change);
-            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-            assert_eq!(cap_of(&tracker), CapabilityVersion::V130, "{no_change}");
-        }
-
-        let cap_152 = wire_patch(r#"{"NodeID": 1, "Cap": 152}"#);
-        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
-        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
-
-        // Go applies any nonzero patch, so lowering to an undefined version (here 1) lowers it.
-        let cap_1 = wire_patch(r#"{"NodeID": 1, "Cap": 1}"#);
-        tracker.apply_peer_patches(std::slice::from_ref(&cap_1), local_now());
-        assert_eq!(u16::from(cap_of(&tracker)), 1, "patch to 1");
-        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
-        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
-
-        // The same peer re-sent whole, decoded from wire JSON that carries no `Cap`.
-        let wire: ts_control_serde::Node = serde_json::from_str(
-            r#"{"ID": 1, "StableID": "versioned", "Name": "versioned.ts.net.",
-                "Addresses": ["100.64.0.1/32"]}"#,
-        )
-        .unwrap();
-        let mut no_cap = ts_control::Node::from(&wire);
-        no_cap.node_key = peer.node_key;
-        assert_eq!(no_cap.cap, CapabilityVersion::ZERO);
-
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![no_cap.clone()],
-                remove: vec![],
-            },
-            local_now(),
-        );
-        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "delta upsert");
-
-        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
-        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![no_cap]), local_now());
-        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "full peer list");
-    }
-
-    /// Channel B: a `PeerChange.online` patch flips a peer's online state without a full node.
-    #[tokio::test]
-    async fn patch_updates_online() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let peer = peer_node("p", [1u8; 32], vec![]); // id == 1, online: None
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&(1 as ts_control::NodeId))
-                .unwrap()
-                .1
-                .online,
-            None
-        );
-
-        let mut patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: Some(true),
-            last_seen: None,
-        };
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&(1 as ts_control::NodeId))
-                .unwrap()
-                .1
-                .online,
-            Some(true),
-            "PeerChange.online=Some(true) marks the peer online"
-        );
-
-        // A subsequent patch flips it offline.
-        patch.online = Some(false);
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&(1 as ts_control::NodeId))
-                .unwrap()
-                .1
-                .online,
-            Some(false)
-        );
-    }
-
-    /// Channel C/D (Go `map.go:updatePeersStateFromResponse`): `online_change` is the sole driver of
-    /// `online`; `peer_seen_change` is the sole driver of `last_seen` (true ⇒ now, false ⇒ cleared)
-    /// and must NEVER touch `online`. Both apply to a peer already in the netmap and ignore unknown
-    /// ids. This pins the fix for the prior bug where channel D wrote `online=false` (conflating
-    /// "not seen recently" with "offline" — distinct signals in Go).
-    #[tokio::test]
-    async fn liveness_change_maps_apply_online() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let peer = peer_node("p", [1u8; 32], vec![]); // id == 1
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
-        // A fixed timestamp (chrono is built without its `clock` feature, so no `Utc::now()`).
-        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-        // Channel C: online_change sets online=true.
-        let mut online_change = std::collections::BTreeMap::new();
-        online_change.insert(1 as ts_control::NodeId, true);
-        online_change.insert(999 as ts_control::NodeId, true); // unknown id — ignored
-        let changed = tracker.apply_liveness_changes(&online_change, &Default::default(), now);
-        assert!(changed);
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&(1 as ts_control::NodeId))
-                .unwrap()
-                .1
-                .online,
-            Some(true)
-        );
-
-        // Channel D: peer_seen_change=true sets last_seen=now and leaves online UNTOUCHED.
-        let mut seen_true = std::collections::BTreeMap::new();
-        seen_true.insert(1 as ts_control::NodeId, true);
-        let changed = tracker.apply_liveness_changes(&Default::default(), &seen_true, now);
-        assert!(changed);
-        {
-            let (_id, node) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-            assert_eq!(
-                node.last_seen,
-                Some(now),
-                "peer_seen_change=true sets last_seen=now"
-            );
-            assert_eq!(
-                node.online,
-                Some(true),
-                "channel D must NOT touch online (still true from channel C)"
-            );
-        }
-
-        // Channel D: peer_seen_change=false clears last_seen, still leaving online untouched.
-        let mut seen_false = std::collections::BTreeMap::new();
-        seen_false.insert(1 as ts_control::NodeId, false);
-        let changed = tracker.apply_liveness_changes(&Default::default(), &seen_false, now);
-        assert!(changed);
-        {
-            let (_id, node) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
-            assert_eq!(
-                node.last_seen, None,
-                "peer_seen_change=false clears last_seen"
-            );
-            assert_eq!(node.online, Some(true), "channel D must NOT mark offline");
-        }
-        assert_eq!(
-            tracker.peer_db.peers().len(),
-            1,
-            "the node is retained, not removed"
-        );
-
-        // No-op when nothing matches / changes.
-        assert!(!tracker.apply_liveness_changes(&Default::default(), &Default::default(), now));
-    }
-
-    /// Security: a `Patch` that rotates the node key must re-satisfy the tailnet-lock authority,
-    /// exactly like a `Delta` upsert. A key-rotation patch whose new signature does NOT verify
-    /// evicts the peer (fail-closed) rather than leaving a now-unverified entry — closing what would
-    /// otherwise be a trust-enforcement bypass via the patch path.
-    #[tokio::test]
-    async fn patch_key_rotation_failing_tka_evicts_peer() {
-        let (authority, sig) = authority_and_valid_sig();
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
-
-        // Admit a correctly-signed peer (id == 1).
-        let good = peer_node("rotator", NODE_KEY_BYTES, sig.clone());
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Full(vec![good.clone()]),
-            local_now(),
-        );
-        assert_eq!(tracker.peer_db.peers().len(), 1);
-
-        // Patch a new node key whose signature is garbage under the active authority.
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: Some([0x33u8; 32].into()),
-            key_signature: Some(vec![0x00, 0x01, 0x02]),
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        let (upserts, deletions) =
-            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-
-        assert_eq!(upserts.len(), 0);
-        assert_eq!(deletions.len(), 1);
-        assert_eq!(tracker.peer_db.peers().len(), 0);
     }
 
     /// A node's `user_id` joins against the accumulated UserProfiles table to resolve the owning
@@ -7017,67 +5982,6 @@ mod tsmp_disco_key_tests {
         assert_eq!(tracker.peer_db.has(&key), Some(peer));
     }
 
-    /// A `PeersChangedPatch` is a control write like any other: one that says nothing about the
-    /// disco key must leave an active TSMP key alone, and one that carries a new key is control
-    /// catching up, so it wins.
-    ///
-    /// The patch path is the subtle one — it starts from the db node, which carries the *effective*
-    /// key, so without re-deriving what control last said it would hand the TSMP key back as if
-    /// control had sent it.
-    #[tokio::test]
-    async fn patch_without_a_disco_key_leaves_the_tsmp_key_active() {
-        let (mut tracker, peer) = tracker_with_control_peer(Some(FROM_CONTROL));
-        let advertised = DiscoPublicKey::from(ADVERTISED);
-        assert!(tracker.learn_disco_key(peer, advertised));
-
-        // A reachability-only patch (the idle-peer-reconnect case) for the same node.
-        let endpoint: std::net::SocketAddr = "203.0.113.9:41641".parse().unwrap();
-        let mut patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: Some(vec![endpoint]),
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-        assert_eq!(
-            effective_key(&tracker, peer),
-            Some(advertised),
-            "a patch that never mentions the disco key must not revert it to control's"
-        );
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&peer)
-                .expect("peer still present")
-                .1
-                .underlay_addresses,
-            vec![endpoint],
-            "and the patch it DID carry still applied"
-        );
-
-        // Now control changes the key through the patch channel. Same rule as the netmap path: the
-        // key lands in control's slot, and the active TSMP key is left alone.
-        patch.disco_key = Some(DiscoPublicKey::from(CONTROL_CAUGHT_UP));
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
-        assert_eq!(
-            effective_key(&tracker, peer),
-            Some(advertised),
-            "a patch carrying a new disco key does not preempt the active TSMP-learned key either"
-        );
-        assert_eq!(
-            tracker.control_disco_key(peer),
-            Some(DiscoPublicKey::from(CONTROL_CAUGHT_UP)),
-            "the patched key is still recorded as what control now says"
-        );
-    }
-
     /// The rule this whole pair of slots exists to express: once the peer has told us its key over
     /// TSMP, control changing its mind is *recorded* but does not take the active slot back — Go
     /// `endpoint.updateDiscoKey`'s `epDisco.tsmpActive = old.tsmpActive || key.IsZero()`.
@@ -7538,155 +6442,6 @@ mod index_eviction_tests {
         node
     }
 
-    fn tailnet_ipv4(host: u8) -> IpAddr {
-        format!("100.64.0.{host}").parse().unwrap()
-    }
-
-    /// The successor's upsert and the departing peer's removal in ONE delta — the ordering
-    /// `apply_peer_update` always applies (upserts, then removals).
-    #[tokio::test]
-    async fn a_delta_that_replaces_a_peer_keeps_the_successor_addressable() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let now = local_now();
-
-        let departing = peer_at("departing", 1, 1, 9);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![departing.clone()],
-                remove: Vec::new(),
-            },
-            now,
-        );
-        assert_eq!(
-            tracker
-                .peer_by_tailnet_ip_opt(tailnet_ipv4(9))
-                .map(|n| &n.stable_id),
-            Some(&departing.stable_id)
-        );
-
-        // Control hands the address and the MagicDNS name to a new node and retires the old one in
-        // the same batch.
-        let mut successor = peer_at("successor", 2, 2, 9);
-        successor.hostname = departing.hostname.clone();
-        successor.disco_key = departing.disco_key;
-
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![successor.clone()],
-                remove: vec![departing.id],
-            },
-            now,
-        );
-
-        assert_eq!(tracker.peer_db.peers().len(), 1, "the old peer is gone");
-        assert_eq!(
-            tracker
-                .peer_by_tailnet_ip_opt(tailnet_ipv4(9))
-                .map(|n| &n.stable_id),
-            Some(&successor.stable_id),
-            "whois and every peerAPI source check resolve through this index"
-        );
-        assert_eq!(
-            tracker
-                .peer_by_name_opt("departing.ts.net")
-                .map(|n| &n.stable_id),
-            Some(&successor.stable_id),
-            "the MagicDNS name follows the address to its new owner"
-        );
-        assert_eq!(
-            tracker
-                .peer_db
-                .get(&successor.disco_key.unwrap())
-                .map(|(_id, n)| &n.stable_id),
-            Some(&successor.stable_id),
-            "and so does the disco key, which is the successor's direct path"
-        );
-    }
-
-    /// The same replacement split across TWO deltas: the successor arrives in one `MapResponse`,
-    /// the departing peer's removal trails in a later one.
-    #[tokio::test]
-    async fn a_removal_trailing_a_later_upsert_keeps_the_successor_addressable() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let now = local_now();
-
-        let departing = peer_at("departing", 1, 1, 9);
-        let successor = peer_at("successor", 2, 2, 9);
-
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![departing.clone()],
-                remove: Vec::new(),
-            },
-            now,
-        );
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![successor.clone()],
-                remove: Vec::new(),
-            },
-            now,
-        );
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: Vec::new(),
-                remove: vec![departing.id],
-            },
-            now,
-        );
-
-        assert_eq!(tracker.peer_db.peers().len(), 1);
-        assert_eq!(
-            tracker
-                .peer_by_tailnet_ip_opt(tailnet_ipv4(9))
-                .map(|n| &n.stable_id),
-            Some(&successor.stable_id),
-            "a removal that arrives late must not evict the address's live owner"
-        );
-        assert!(
-            tracker
-                .whois_opt("100.64.0.9:80".parse().unwrap())
-                .is_some(),
-            "so whois still identifies the peer that is present and handshaking"
-        );
-    }
-
-    /// The positive case, through the same path: a peer removed while it still owns its rows is
-    /// really gone from every index, so the guard cannot pass by never evicting anything.
-    #[tokio::test]
-    async fn a_removal_with_no_successor_clears_the_indexes() {
-        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
-        let now = local_now();
-
-        let peer = peer_at("solo", 1, 1, 9);
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![peer.clone()],
-                remove: Vec::new(),
-            },
-            now,
-        );
-        tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: Vec::new(),
-                remove: vec![peer.id],
-            },
-            now,
-        );
-
-        assert!(tracker.peer_db.peers().is_empty());
-        assert!(tracker.peer_by_tailnet_ip_opt(tailnet_ipv4(9)).is_none());
-        assert!(tracker.peer_by_name_opt("solo.ts.net").is_none());
-        assert!(tracker.peer_db.get(&peer.node_key).is_none());
-        assert!(tracker.peer_db.get(&peer.stable_id).is_none());
-        assert!(
-            tracker
-                .whois_opt("100.64.0.9:80".parse().unwrap())
-                .is_none(),
-            "a departed peer must not stay attributable by its old address"
-        );
-    }
-
     /// A device re-registered as a new node keeps its node key, and this node, reconnecting,
     /// sees the new node in a fresh full map that no longer has the old one. The tracker deletes
     /// the old row and upserts the new one in one snapshot; the tunnel ends with the new row on
@@ -7993,13 +6748,13 @@ mod expiry_tests {
         );
     }
 
-    /// The recovery path, through the channel that actually carries it: control extends an expired
-    /// peer's key with a `PeerChange` that restates only `KeyExpiry`. The peer has to come back
-    /// with its direct candidates and its home DERP, not merely with a usable node key — flagging
-    /// cleared all three, the patch restates none of them, and a peer that is un-expired but has
-    /// neither an endpoint nor a DERP home is unroutable until the next full netmap.
+    /// The recovery path, on the whole set the control runner sends: control extends an expired
+    /// peer's key (a `PeerChange` restating only `KeyExpiry`, folded into the row). The peer has
+    /// to come back with its direct candidates and its home DERP, not merely with a usable node
+    /// key: flagging cleared all three, and a peer that is un-expired but has neither an endpoint
+    /// nor a DERP home is unroutable.
     #[tokio::test]
-    async fn an_expiry_only_patch_restores_the_peers_routes() {
+    async fn an_extension_in_a_whole_set_restores_the_peers_routes() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
         let peer = expiring_peer("eXtEnDeD", 6, Some(now - TimeDelta::hours(1)));
@@ -8015,21 +6770,23 @@ mod expiry_tests {
             "flagged on the way in"
         );
 
-        // Exactly the shape of a `PeerChange` that only extends the key's life.
-        let patch = ts_control::PeerChange {
-            id: peer.id,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
+        let extended = Node {
             node_key_expiry: Some(now + TimeDelta::days(30)),
-            online: None,
-            last_seen: None,
+            ..peer.clone()
         };
-        tracker.apply_peer_patches(std::slice::from_ref(&patch), now);
+        let all: ts_control::PeerMap = Arc::new(
+            [(extended.id, Arc::new(extended.clone()))]
+                .into_iter()
+                .collect(),
+        );
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Rebuild {
+                upsert: vec![extended],
+                remove: Vec::new(),
+                all,
+            },
+            now,
+        );
 
         let (_id, stored) = tracker.peer_db.get(&peer.stable_id).expect("still a peer");
         assert!(!stored.expired, "the extension un-expires the peer");
@@ -8545,15 +7302,16 @@ mod peer_identity_tests {
         assert_eq!(net.tunnel_key(id), Some(key(7)));
     }
 
-    /// T13 through the expiry timer and an expiry-only patch: the row the timer breaks, and the
-    /// row a patch extends (the expiry pass restores its key), keep the `PeerId`, with no deletion.
+    /// T13 through the expiry timer and an extension: the row the timer breaks keeps its
+    /// `PeerId`, published as an upsert that takes it out of the tunnel, and the whole set that
+    /// extends it (the expiry pass restores its key) keeps it too, with no deletion.
     #[tokio::test]
     async fn timer_expiry_and_patch_extension_keep_the_peer_id() {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
         peer.node_key_expiry = Some(now + TimeDelta::hours(1));
-        net.install_at(ts_control::PeerUpdate::Full(vec![peer]), now);
+        net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
 
         let later = now + TimeDelta::hours(2);
@@ -8564,178 +7322,39 @@ mod peer_identity_tests {
         assert!(net.tracker.peer_db.get(&id).unwrap().1.expired);
         assert_eq!(net.tunnel_key(id), None);
 
-        let extend = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: None,
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: Some(later + TimeDelta::hours(1)),
-            online: None,
-            last_seen: None,
-        };
-        let (upserts, deletions) = net
-            .tracker
-            .apply_peer_patches(std::slice::from_ref(&extend), later);
-        net.publish(upserts.clone(), deletions.clone());
+        peer.node_key_expiry = Some(later + TimeDelta::hours(1));
+        let (upserts, deletions) = net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
         assert_eq!((upserts, deletions), ([id].into(), HashSet::new()));
         assert_eq!(net.tunnel_key(id), Some(key(7)));
     }
 
-    /// A patch rotating the key of a peer this node holds expired, with a new expiry, is a live new
-    /// peer: the new key control sent is not held broken, as Go patches the pristine row and flags
-    /// it again.
+    /// A whole set rotating the key of a peer this node holds expired, with a new expiry, makes
+    /// it a live new peer: the new key control sent is not held broken, as Go flags the pristine
+    /// row again.
     #[tokio::test]
-    async fn a_patch_rotating_an_expired_peers_key_is_a_live_new_peer() {
+    async fn a_whole_set_rotating_an_expired_peers_key_is_a_live_new_peer() {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
         peer.node_key_expiry = Some(now + TimeDelta::hours(1));
-        net.install_at(ts_control::PeerUpdate::Full(vec![peer]), now);
+        net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
         let later = now + TimeDelta::hours(2);
         let expired = net.tracker.reevaluate_expiry(later);
         net.publish(expired, HashSet::new());
         assert!(net.tracker.peer_db.get(&id).unwrap().1.expired);
 
-        let rotate = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: Some(key(8)),
-            key_signature: None,
-            disco_key: None,
+        let rotated_row = Node {
+            node_key: key(8),
             node_key_expiry: Some(later + TimeDelta::hours(1)),
-            online: None,
-            last_seen: None,
+            ..peer
         };
-        let (upserts, deletions) = net.tracker.apply_peer_patches(&[rotate], later);
-        net.publish(upserts.clone(), deletions.clone());
+        let (upserts, deletions) =
+            net.install_at(ts_control::PeerUpdate::Full(vec![rotated_row]), later);
         let rotated = net.id(1);
         assert_eq!((upserts, deletions), ([rotated].into(), [id].into()));
         assert!(!net.tracker.peer_db.get(&rotated).unwrap().1.expired);
         assert_eq!(net.tunnel_key(rotated), Some(key(8)));
-    }
-
-    /// A patch carrying only `node_key` (and, with `disco`, a new disco key) for control ID `id`.
-    fn rotate(id: i64, node_key: u8, disco: Option<u8>) -> ts_control::PeerChange {
-        ts_control::PeerChange {
-            id,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: Some(key(node_key)),
-            key_signature: None,
-            disco_key: disco.map(|byte| DiscoPublicKey::from([byte; 32])),
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        }
-    }
-
-    /// One patch batch for one node, applied in order (Go `map.go:621`): a liveness patch, then a
-    /// key rotation. The row the first upserts, the second retires, so it is published as a
-    /// deletion only, in both the incremental and the reinstall arm.
-    #[tokio::test]
-    async fn a_patch_batch_publishes_a_retired_peer_only_as_a_deletion() {
-        for reinstall in [false, true] {
-            let mut net = Harness::new();
-            net.full(vec![row(1, "a", 7, 1, 1)]);
-            let id = net.id(1);
-            let online = ts_control::PeerChange {
-                online: Some(true),
-                node_key: None,
-                ..rotate(1, 7, None)
-            };
-            let batch = [online, rotate(1, 8, None)];
-            let (upserts, deletions) = if reinstall {
-                net.tracker.rebuild_netmap_with_patches(&batch, local_now())
-            } else {
-                net.tracker.apply_peer_patches(&batch, local_now())
-            };
-            net.publish(upserts.clone(), deletions.clone());
-            let rotated = net.id(1);
-            assert_eq!((upserts, deletions), ([rotated].into(), [id].into()));
-            assert_eq!(net.tunnel_key(rotated), Some(key(8)));
-        }
-    }
-
-    /// The reinstall a patch triggers under `disable-delta-updates` restates every peer's
-    /// inactive disco key: one another peer claimed last, and gave up with its row, comes back to
-    /// the peer that still holds it (#740 `7aeff618`), as the old per-row re-install did.
-    #[tokio::test]
-    async fn the_reinstall_after_patches_restates_each_inactive_disco_key() {
-        let mut net = Harness::new();
-        net.full(vec![row(1, "a", 7, 9, 1), row(2, "b", 8, 9, 2)]);
-        let (a, b) = (net.id(1), net.id(2));
-        let shared = DiscoPublicKey::from([9; 32]);
-        assert!(
-            net.tracker
-                .learn_disco_key(a, DiscoPublicKey::from([0x55; 32]))
-        );
-        assert!(
-            net.tracker
-                .learn_disco_key(b, DiscoPublicKey::from([0x66; 32]))
-        );
-        let known = |net: &Harness| {
-            let found = net.tracker.peer_db.peer_by_known_disco_key(&shared);
-            found.map(|(id, _, matched)| (id, matched))
-        };
-        assert_eq!(known(&net), Some((b, DiscoKeyMatch::Inactive)));
-
-        let (upserts, deletions) = net
-            .tracker
-            .rebuild_netmap_with_patches(&[rotate(2, 18, Some(19))], local_now());
-        net.publish(upserts, deletions.clone());
-        assert_eq!(deletions, [b].into());
-        assert_eq!(known(&net), Some((a, DiscoKeyMatch::Inactive)));
-    }
-
-    /// The reinstall's own expiry pass can release an inactive disco key too: B claimed X last
-    /// and expires, so its disco state starts again and its claim goes. A, which still holds X,
-    /// gets it back, as Go drops only B's association (`peermap.go:268`).
-    #[tokio::test]
-    async fn the_reinstall_after_patches_restates_an_inactive_key_its_expiry_pass_released() {
-        let mut net = Harness::new();
-        let now = local_now();
-        let mut b = row(2, "b", 8, 2, 2);
-        b.node_key_expiry = Some(now + TimeDelta::hours(1));
-        net.install_at(
-            ts_control::PeerUpdate::Full(vec![row(1, "a", 7, 1, 1), b]),
-            now,
-        );
-        let (a, b) = (net.id(1), net.id(2));
-        let shared = DiscoPublicKey::from([0x55; 32]);
-        for (id, control) in [(a, 1), (b, 2)] {
-            assert!(net.tracker.learn_disco_key(id, shared));
-            assert!(
-                net.tracker
-                    .observe_disco_key(id, DiscoPublicKey::from([control; 32]))
-            );
-        }
-        let known = |net: &Harness| {
-            let found = net.tracker.peer_db.peer_by_known_disco_key(&shared);
-            found.map(|(id, _, matched)| (id, matched))
-        };
-        assert_eq!(known(&net), Some((b, DiscoKeyMatch::Inactive)));
-
-        let online = ts_control::PeerChange {
-            online: Some(true),
-            node_key: None,
-            ..rotate(1, 7, None)
-        };
-        let later = now + TimeDelta::hours(2);
-        let (upserts, deletions) = net.tracker.rebuild_netmap_with_patches(&[online], later);
-        net.publish(upserts, deletions.clone());
-        assert_eq!(deletions, HashSet::new());
-        assert!(net.tracker.peer_db.get(&b).unwrap().1.expired);
-        assert_eq!(known(&net), Some((a, DiscoKeyMatch::Inactive)));
     }
 
     /// Expiry on the timer that leaves the key bytes as they were (control sent a key already in
@@ -8767,25 +7386,6 @@ mod peer_identity_tests {
             !net.tracker.learn_disco_key(id, tsmp),
             "the TSMP key is still held"
         );
-    }
-
-    /// The reinstall a patch triggers under `disable-delta-updates` runs the expiry pass over every
-    /// stored peer again, as Go's full arm re-runs `flagExpiredPeers` (`map.go:1003-1028`).
-    #[tokio::test]
-    async fn the_reinstall_after_patches_runs_the_expiry_pass_again() {
-        let mut net = Harness::new();
-        let now = local_now();
-        let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
-        net.install_at(ts_control::PeerUpdate::Full(vec![peer]), now);
-        let id = net.id(1);
-
-        let later = now + TimeDelta::hours(2);
-        let (upserts, deletions) = net.tracker.rebuild_netmap_with_patches(&[], later);
-        net.publish(upserts.clone(), deletions.clone());
-        assert_eq!((upserts, deletions), ([id].into(), HashSet::new()));
-        assert!(net.tracker.peer_db.get(&id).unwrap().1.expired);
-        assert_eq!(net.tunnel_key(id), None);
     }
 
     /// Expiry on the timer breaks the key in place, so the peer keeps its `PeerId` but is a new
@@ -8820,9 +7420,9 @@ mod peer_identity_tests {
         );
     }
 
-    /// A row held broken for expiry and restated as it is — a liveness flip, a TSMP disco key, a
-    /// whole-netmap re-install after patches — keeps its `PeerId` and the key control sent: none of
-    /// them changes the identity, so a later extension still finds the same peer.
+    /// A row held broken for expiry and restated as it is (a TSMP disco key, a whole set restating
+    /// it) keeps its `PeerId` and the key control sent: neither changes the identity, so a later
+    /// extension still finds the same peer.
     #[tokio::test]
     async fn a_row_held_broken_for_expiry_keeps_its_peer_id_when_restated() {
         let mut net = Harness::new();
@@ -8835,18 +7435,13 @@ mod peer_identity_tests {
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), later);
         assert!(net.tracker.peer_db.get(&id).unwrap().1.expired);
 
-        let online = [(1, true)].into_iter().collect();
-        assert!(
-            net.tracker
-                .apply_liveness_changes(&online, &Default::default(), later)
-        );
         assert!(
             net.tracker
                 .learn_disco_key(id, DiscoPublicKey::from([0x55; 32]))
         );
-        let (upserts, deletions) = net.tracker.rebuild_netmap_with_patches(&[], later);
+        let (_, deletions) =
+            net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), later);
         assert_eq!(deletions, HashSet::new());
-        assert_eq!(upserts, [id].into());
         assert_eq!(net.id(1), id);
 
         peer.node_key_expiry = Some(later + TimeDelta::hours(1));
@@ -8870,50 +7465,10 @@ mod peer_identity_tests {
         assert_eq!(net.tunnel_key(second), Some(key(7)));
     }
 
-    /// A delta that re-sends a control ID with a new key, and a patch that rotates a key, both
-    /// replace the row: the old `PeerId` is deleted and the new one upserted.
-    #[tokio::test]
-    async fn a_delta_or_patch_with_a_new_key_replaces_the_peer() {
-        let mut net = Harness::new();
-        net.full(vec![row(1, "a", 7, 1, 1)]);
-        let first = net.id(1);
-
-        let (upserts, deletions) = net.install(ts_control::PeerUpdate::Delta {
-            upsert: vec![row(1, "a", 8, 1, 1)],
-            remove: vec![],
-        });
-        let second = net.id(1);
-        assert_ne!(second, first);
-        assert_eq!((upserts, deletions), ([second].into(), [first].into()));
-
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: Some(key(9)),
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
-        let (upserts, deletions) = net.tracker.apply_peer_patches(&[patch], local_now());
-        net.publish(upserts.clone(), deletions.clone());
-        let third = net.id(1);
-        assert_ne!(third, second);
-        assert_eq!((upserts, deletions), ([third].into(), [second].into()));
-        assert_eq!(
-            (net.tunnel_key(second), net.tunnel_key(third)),
-            (None, Some(key(9)))
-        );
-    }
-
     /// A row's identity is the key control sent, never the key this node broke for expiry: a key
     /// whose bytes are another key's broken form is a new key, live or flagged expired by control,
-    /// as Go compares node keys as they are (`magicsock.go:3280,3332`). Full, delta and patch each
-    /// delete the old `PeerId`.
+    /// as Go compares node keys as they are (`magicsock.go:3280,3332`). Each whole set deletes the
+    /// old `PeerId`.
     #[tokio::test]
     async fn a_key_shaped_like_a_broken_key_is_a_new_peer() {
         let marked = ts_keys::node_public_with_bad_old_prefix(key(7));
@@ -8921,49 +7476,17 @@ mod peer_identity_tests {
             node_key: marked,
             ..row(1, "a", 7, 1, 1)
         };
-        let patch = ts_control::PeerChange {
-            id: 1,
-            derp_region: None,
-            cap: None,
-            cap_map: None,
-            underlay_addresses: None,
-            node_key: Some(marked),
-            key_signature: None,
-            disco_key: None,
-            node_key_expiry: None,
-            online: None,
-            last_seen: None,
-        };
 
         // Control flags the row expired and sends the marked bytes as its key.
         let flagged = Node {
             expired: true,
             ..live.clone()
         };
-        for (path, next) in [
-            ("full", &live),
-            ("delta", &live),
-            ("patch", &live),
-            ("full, control-expired", &flagged),
-            ("delta, control-expired", &flagged),
-        ] {
+        for (path, next) in [("full", &live), ("full, control-expired", &flagged)] {
             let mut net = Harness::new();
             net.full(vec![row(1, "a", 7, 1, 1)]);
             let first = net.id(1);
-            let (upserts, deletions) = match path {
-                "full" | "full, control-expired" => net.full(vec![next.clone()]),
-                "delta" | "delta, control-expired" => net.install(ts_control::PeerUpdate::Delta {
-                    upsert: vec![next.clone()],
-                    remove: vec![],
-                }),
-                _ => {
-                    let changes = net
-                        .tracker
-                        .apply_peer_patches(std::slice::from_ref(&patch), local_now());
-                    net.publish(changes.0.clone(), changes.1.clone());
-                    changes
-                }
-            };
+            let (upserts, deletions) = net.full(vec![next.clone()]);
             let second = net.id(1);
             assert_ne!(second, first, "{path}");
             assert_eq!(
@@ -8979,20 +7502,16 @@ mod peer_identity_tests {
             );
         }
 
-        // A patch from control's marked, expired key to the key it is the mark of.
+        // A whole set from control's marked, expired key to the key it is the mark of.
         let mut net = Harness::new();
         net.full(vec![flagged.clone()]);
         let first = net.id(1);
-        let restore = ts_control::PeerChange {
-            node_key: Some(key(7)),
-            ..patch.clone()
-        };
-        let (upserts, deletions) = net
-            .tracker
-            .apply_peer_patches(std::slice::from_ref(&restore), local_now());
-        net.publish(upserts.clone(), deletions.clone());
+        let (upserts, deletions) = net.full(vec![Node {
+            node_key: key(7),
+            ..flagged.clone()
+        }]);
         let second = net.id(1);
-        assert_ne!(second, first, "patch to the unmarked key");
+        assert_ne!(second, first, "a whole set to the unmarked key");
         assert_eq!((upserts, deletions), ([second].into(), [first].into()));
 
         // Two keys that only differ where expiry marks them, each past its expiry: the second is
@@ -9065,44 +7584,42 @@ mod peer_identity_tests {
         }
     }
 
-    /// Go `node_backend_test.go:815` `TestNodeBackendIndexReuseEviction`, through the tracker's
-    /// delta path, with the tunnel alongside: a peer's address, name and key lookups survive the
-    /// removal or re-addressing of the peer whose address it took.
+    /// Go `node_backend_test.go:815` `TestNodeBackendIndexReuseEviction`, through the whole peer
+    /// sets the control runner sends, with the tunnel alongside: a peer's address, name and key
+    /// lookups survive the removal or re-addressing of the peer whose address it took.
     #[tokio::test]
     async fn go_node_backend_index_reuse_eviction() {
         let addr = IpAddr::from([192, 0, 2, 1]);
         let fqdn = "runner.example.ts.net";
-        let delta =
-            |upsert: Vec<Node>, remove: Vec<i64>| ts_control::PeerUpdate::Delta { upsert, remove };
         let owner = |net: &Harness, ip: IpAddr| net.tracker.peer_db.get(&ip).map(|(_, n)| n.id);
 
         // remove-after-reuse
         let mut net = Harness::new();
         net.full(vec![row(1, "stable1", 1, 1, 1)]);
-        net.install(delta(vec![row(2, "stable2", 2, 2, 1)], vec![]));
-        net.install(delta(vec![], vec![1]));
+        net.full(vec![row(1, "stable1", 1, 1, 1), row(2, "stable2", 2, 2, 1)]);
+        net.full(vec![row(2, "stable2", 2, 2, 1)]);
         assert_eq!(owner(&net, addr), Some(2));
         assert_eq!(net.tracker.peer_db.get(&fqdn).map(|(_, n)| n.id), Some(2));
         assert_eq!(net.tracker.peer_db.has(&key(2)), Some(net.id(2)));
         assert_eq!(net.tracker.peer_db.has(&key(1)), None);
         assert_eq!(net.wg.peer_id(key(2)), Some(ts_tunnel::PeerId(net.id(2).0)));
         assert_eq!(net.wg.peer_id(key(1)), None);
-        net.install(delta(vec![], vec![2]));
+        net.full(vec![]);
         assert_eq!(owner(&net, addr), None);
         assert_eq!(net.wg.peer_id(key(2)), None);
 
         // single-response-sort-order
         let mut net = Harness::new();
         net.full(vec![row(10, "stable10", 10, 10, 1)]);
-        net.install(delta(vec![row(2, "stable2", 2, 2, 1)], vec![10]));
+        net.full(vec![row(2, "stable2", 2, 2, 1)]);
         assert_eq!(owner(&net, addr), Some(2));
         assert_eq!(net.wg.peer_id(key(10)), None);
 
         // upsert-eviction
         let mut net = Harness::new();
         net.full(vec![row(1, "stable1", 1, 1, 1)]);
-        net.install(delta(vec![row(2, "stable2", 2, 2, 1)], vec![]));
-        net.install(delta(vec![row(1, "stable1", 1, 1, 9)], vec![]));
+        net.full(vec![row(1, "stable1", 1, 1, 1), row(2, "stable2", 2, 2, 1)]);
+        net.full(vec![row(1, "stable1", 1, 1, 9), row(2, "stable2", 2, 2, 1)]);
         assert_eq!(owner(&net, addr), Some(2));
         assert_eq!(owner(&net, IpAddr::from([192, 0, 2, 9])), Some(1));
         assert_eq!(net.wg.peer_id(key(1)), Some(ts_tunnel::PeerId(net.id(1).0)));

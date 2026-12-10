@@ -1876,6 +1876,13 @@ pub(crate) async fn load_cached_netmap(
         update.peer_patches.clear();
     }
 
+    // The peer tracker installs only whole peer sets. A frame an earlier version cached as
+    // control sent it (before the cache was written from the installed netmap) can carry
+    // `OnlineChange` and `PeerSeenChange` beside its `Peers`. Replayed at a cold start, before any
+    // row is installed, they named no installed peer and changed nothing, so they are dropped here.
+    update.online_change.clear();
+    update.peer_seen_change.clear();
+
     Some(update)
 }
 
@@ -4074,6 +4081,34 @@ mod cached_replay_tests {
         "Endpoints": ["192.0.2.7:41641"],
         "HomeDERP": 3
     }"#;
+
+    /// A netmap an earlier version cached as control sent it can carry `OnlineChange` and
+    /// `PeerSeenChange` beside its `Peers`. The replay hands the peer tracker the peer set without
+    /// them, as the tracker installs only whole peer sets.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replayed_netmap_carries_no_liveness_maps() {
+        let dir = cache_dir_with(
+            "liveness-maps",
+            r#""OnlineChange": { "2": true }, "PeerSeenChange": { "2": false },"#,
+            UNSIGNED_CACHED_PEER,
+        );
+        let cache = ts_control::NetmapCache::new(&dir);
+
+        let replayed = super::replay_from_disk(&cache)
+            .await
+            .expect("the cached netmap replays");
+        assert!(
+            matches!(&replayed.peer_update, Some(ts_control::PeerUpdate::Full(peers)) if peers.len() == 1),
+            "the lock-off cache replays its peer: {:?}",
+            replayed.peer_update
+        );
+        assert!(replayed.online_change.is_empty());
+        assert!(replayed.peer_seen_change.is_empty());
+        assert!(replayed.peer_patches.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// End to end over the files a cold start actually finds: the chain start-up opens from the
     /// cache directory is at the cached frame's head, so the cached peers go to the tracker's
