@@ -196,16 +196,6 @@ impl<'n> ControlRow<'n> {
         let view = View::Edited(Box::new(view));
         Self { view, ..self }
     }
-
-    /// Apply a patch control sent: only a node key in it changes the key control sent.
-    pub(crate) fn apply(&mut self, patch: &ts_control::PeerChange) {
-        patch.apply_to(self.view.to_mut());
-        if let Some(key) = patch.node_key {
-            self.key = key;
-            // Control restated the key, so this node's own break of it no longer applies.
-            self.view.to_mut().expired = false;
-        }
-    }
 }
 
 /// What [`PeerDb::upsert_admitted`] did: the row's `PeerId`, whether its view changed, and the row
@@ -221,6 +211,13 @@ pub(crate) struct Upsert {
 /// makes it a new endpoint.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ViewEdit {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no production caller reads it since the liveness maps left"
+        )
+    )]
     pub(crate) changed: bool,
     pub(crate) new_endpoint: bool,
 }
@@ -301,7 +298,7 @@ impl PeerDb {
         (peer == id).then_some(key)
     }
 
-    /// The stored row under control ID `id`, to apply a patch to.
+    /// The stored row under control ID `id`.
     pub(crate) fn control_row(
         &self,
         id: ts_control::NodeId,
@@ -331,11 +328,6 @@ impl PeerDb {
             changed,
             new_endpoint,
         })
-    }
-
-    /// Remove the row control sent under `id`: a withdrawal, or a row the lock rejects.
-    pub(crate) fn remove_control(&mut self, id: ts_control::NodeId) -> Option<PeerId> {
-        self.remove(&id).map(|(id, _)| id)
     }
 
     /// Remove the stored row `id`, which a pass over the stored rows selected.
@@ -1661,13 +1653,13 @@ mod test {
             }
             assert_eq!(db.get(&stable).map(|(id, _)| id), Some(ids[&2]));
 
-            db.remove_control(2).unwrap();
+            db.remove(&ids[&2]).unwrap();
             assert_eq!(
                 db.get(&stable).map(|(id, _)| id),
                 Some(ids[&1]),
                 "the surviving row still resolves by stable ID"
             );
-            db.remove_control(1).unwrap();
+            db.remove(&ids[&1]).unwrap();
             assert!(db.get(&stable).is_none());
             assert!(db.index_state.is_empty());
         }

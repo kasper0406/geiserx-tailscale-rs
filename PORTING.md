@@ -800,7 +800,10 @@ last one.
   *before* the patches are rebuilt as a full update. The escape hatch exists precisely for the case
   where control has decided this client's incremental path cannot be trusted; covering one of its two
   delta mechanisms does not achieve that. The gate belongs above both, at the one point the map
-  response is dispatched, not inside either applier.
+  response is dispatched, not inside either applier. *Moot since the peer tracker installs only whole
+  peer sets:* the control client folds every response, and the tracker gets each map as one whole
+  set (`PeerUpdate::Full` when a stream opens, `PeerUpdate::Rebuild` after), which is the
+  attribute's full arm on every map; its delta and patch paths are removed.
 
 - **The `disable-delta-updates` full arm omits the tailnet-lock re-filter upstream runs**
   (`ipn/ipnlocal/local.go`: `tkaFilterNetmapLocked` immediately before `setNetMapLocked`;
@@ -817,8 +820,10 @@ last one.
   this tree rewrites an expiry-flagged peer's node key via
   `ts_keys::node_public_with_bad_old_prefix`, so a whole-database re-filter would evict it and lose
   the diagnostic — which is why the audit filed this **minor** rather than as a security regression.
-  It is still a divergence on the arm #442 introduced, and the disclosed reason argues for a
-  *narrower* gate (exempt the expiry-flagged rewrite) rather than for no gate.
+  *Moot since the peer tracker installs only whole peer sets:* every map runs the whole-set lock
+  filter, and `rebuild_netmap_with_patches` is removed. It was a divergence on the arm #442
+  introduced, and the disclosed reason argues for a *narrower* gate (exempt the expiry-flagged
+  rewrite) rather than for no gate.
 
 #### Read at this revision
 
@@ -2797,7 +2802,7 @@ kept in full because their yield is lumpy, not because it is zero:
    purpose is to enumerate something owes you a read of the enumeration, and its commit log will never
    tell you that. **Record the clean reads too.** `tailcfg.PeerChange`'s eleven fields were walked at
    this revision and are all modelled *and* applied (`ts_control_serde::netmap::PeerChange`,
-   `ts_runtime::peer_tracker::apply_peer_patches`), so that enumeration is done and the next revision
+   `ts_control::PeerChange::apply_to`), so that enumeration is done and the next revision
    should spend its hour elsewhere. **`disco`'s nine message types were walked at the revision after
    that** — the previous revision had "spot-checked" them as "apparently complete", which is exactly
    the verdict a structural check gives — and paid two rows, both of the shapes named above: a `Ping`

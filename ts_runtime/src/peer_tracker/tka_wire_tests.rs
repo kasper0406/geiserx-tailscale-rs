@@ -723,36 +723,26 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
 
     // A response with no peer set, control's clock moved again: the expiry pass runs over the
-    // installed rows. The online flip marks when it has been handled.
-    env.publish(Arc::new(ts_control::StateUpdate {
-        control_time: Some(local_now() + chrono::TimeDelta::hours(4)),
-        peer_update: None,
-        online_change: [(1, true)].into(),
-        ..super::tka_tests::netmap_with_peers(Vec::new())
-    }))
-    .await
-    .expect("publish the clock");
-    let peers = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let peers = tracker
-                .ask(super::AllPeers)
-                .await
-                .expect("peer tracker is alive");
-            if peers.iter().any(|p| p.online == Some(true)) {
-                return peers;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the clock-only response is handled");
+    // installed rows. Asked, so it has been handled when the reply arrives.
+    tracker
+        .ask(Arc::new(ts_control::StateUpdate {
+            control_time: Some(local_now() + chrono::TimeDelta::hours(4)),
+            peer_update: None,
+            ..super::tka_tests::netmap_with_peers(Vec::new())
+        }))
+        .await
+        .expect("the clock-only response is handled");
+    let peers = tracker
+        .ask(super::AllPeers)
+        .await
+        .expect("peer tracker is alive");
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
 
-    // What the dataplane received: the set's snapshot and the clock-only one, each with the
-    // verified key.
+    // What the dataplane received, each snapshot with the verified key. The clock-only response
+    // changes no row, so it may publish nothing after the set's snapshot.
     let published = KeyTap::published(&env, &tap).await;
-    assert!(published.len() >= 2, "{published:?}");
+    assert!(!published.is_empty(), "{published:?}");
     assert!(
         published.iter().all(|k| *k == Some(marked(key))),
         "{published:?}"
