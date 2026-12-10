@@ -104,6 +104,21 @@ async fn run_disco_key_observer(
     }
 }
 
+/// Test access to the observer forwarder (`run_disco_key_observer`), over a channel the test feeds.
+#[cfg(test)]
+pub(crate) mod s2b2_support {
+    use super::*;
+
+    /// Run the real observer forwarder until its channel closes.
+    pub(crate) async fn run_observer(
+        observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+        env: Env,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        run_disco_key_observer(observed, env, shutdown).await;
+    }
+}
+
 /// How often to (re)ping candidate endpoints. [`MagicSock::send_pings`] only pings paths that
 /// need (re)confirmation, so this interval just bounds how quickly an expired path
 /// (`TRUST_DURATION`) is re-confirmed.

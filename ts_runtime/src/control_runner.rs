@@ -4565,3 +4565,37 @@ mod forward_control_time_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod s2b2_support {
+    //! The runner's own cold-start replay, for the differential test of the peer tracker
+    //! (`peer_tracker/differential_tests.rs`): it needs the private function.
+
+    use kameo::actor::ActorRef;
+
+    use crate::peer_tracker::PeerTracker;
+
+    /// The runner's own hand-over of an accepted map: the update, then the `Install`, on the bus.
+    pub(crate) async fn publish_map(
+        env: &crate::Env,
+        update: std::sync::Arc<ts_control::StateUpdate>,
+        install: crate::peer_tracker::Install,
+    ) -> bool {
+        super::publish_map(env, update, install).await
+    }
+
+    /// Run the runner's replay over the netmap cache in `dir`, with no chain stored.
+    pub(crate) async fn replay(
+        dir: &std::path::Path,
+        env: &crate::Env,
+        _tracker: &ActorRef<PeerTracker>,
+    ) -> Option<ts_derp::RegionId> {
+        let (home_tx, _home_rx) = tokio::sync::watch::channel(None);
+        super::replay_netmap_cache(
+            &ts_control::NetmapCache::new(dir),
+            &crate::tka_chain::ChainState::None,
+            env,
+            &home_tx,
+        )
+        .await
+    }
+}

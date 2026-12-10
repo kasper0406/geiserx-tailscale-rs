@@ -826,6 +826,20 @@ async fn forward_disco_key_adverts(
     }
 }
 
+/// Test access to the TSMP advertisement forwarder ([`forward_disco_key_adverts`]).
+#[cfg(test)]
+pub(crate) mod s2b2_support {
+    use super::*;
+
+    /// Run the real forwarder until its channel closes.
+    pub(crate) async fn forward_adverts(
+        adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+        env: Env,
+    ) {
+        forward_disco_key_adverts(adverts, env).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ts_control::{Node, StableNodeId, TailnetAddress};

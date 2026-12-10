@@ -21,6 +21,8 @@ use crate::{
     status::StatusNode,
 };
 
+#[cfg(test)]
+mod differential_tests;
 mod node_backend;
 mod peer_db;
 #[cfg(test)]
@@ -49,11 +51,53 @@ fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey>
 /// (unrepresentable) falls back to the epoch itself, which the expiry pass then refuses as being
 /// before its hardcoded epoch — fail-safe: flag nothing rather than expire everything.
 fn local_now() -> chrono::DateTime<chrono::Utc> {
+    #[cfg(test)]
+    if let Some(now) = test_clock::now() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()))
         .unwrap_or_default()
+}
+
+/// A wall clock that moves only with tokio's (paused) clock, for the tests whose expectations sit a
+/// few seconds from a key's expiry: a scheduler pause then cannot move the wall time past them.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::RefCell;
+
+    use chrono::{DateTime, Utc};
+
+    thread_local! {
+        static CLOCK: RefCell<Option<(DateTime<Utc>, tokio::time::Instant)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// The installed clock's reading: its base plus the tokio time elapsed since it was installed.
+    pub(crate) fn now() -> Option<DateTime<Utc>> {
+        CLOCK.with_borrow(|clock| {
+            let (base, start) = (*clock)?;
+            let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+            Some(base + chrono::TimeDelta::from_std(elapsed).ok()?)
+        })
+    }
+
+    /// Keeps the clock installed on this thread until dropped.
+    pub(crate) struct Guard;
+
+    /// Read `base` now, and `base` plus tokio's elapsed time after that, on this thread.
+    pub(crate) fn install(base: DateTime<Utc>) -> Guard {
+        CLOCK.set(Some((base, tokio::time::Instant::now())));
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
 }
 
 /// The two disco keys a peer can present, and which of them is currently active — Go
