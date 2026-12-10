@@ -2,24 +2,31 @@
 //! `LocalBackend` runs on a netmap before it hands it over: `flagExpiredPeers`, then
 //! `tkaFilterNetmapLocked`, then `setNetMapLocked` (design §2d.1).
 //!
-//! A plain synchronous struct: no channels, no clock, no actor. Nothing in the running node uses it
-//! yet; the backend hosts it from S2b (docs/F2BC-SCOPE.md). It owns no logic of its own for what it
-//! decides: row identity is [`PeerDb`]'s, expiry is [`ExpiryManager`]'s and the lock verdicts are
-//! the tracker's, the same code the tracker's whole admission runs.
+//! A plain synchronous struct: no channels, no clock, no actor. The peer tracker hosts it
+//! (docs/S2B-SCOPE.md): it is the one installer of the tracker's rows. It owns no logic of its own
+//! for what it decides: row identity is [`PeerDb`]'s, expiry is [`ExpiryManager`]'s and the lock
+//! verdicts are the tracker's, the same code every whole-map admission runs.
 //!
 //! **Invariant.** After every operation the installed rows are exactly `admit(R)`, and the retained
 //! map's other rows are the ones the lock filtered: `admit` projects each row of `R` for expiry at
 //! the context's time, then runs the lock filter (per-row verdict, then the rotation filter) over
-//! the projected set, and `R` is the map's rows as control sent them for [`NodeBackend::install`]
-//! and [`NodeBackend::readmit`], and the installed views for [`NodeBackend::refilter_expiry`].
+//! the projected set, and `R` is the map's rows as control sent them for [`NodeBackend::install_with`]
+//! and [`NodeBackend::readmit_with`], and the installed views for [`NodeBackend::refilter_expiry_with`].
 
 use std::{collections::HashSet, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use ts_control::{ExpiryManager, FoldedMap, Node};
+use ts_keys::DiscoPublicKey;
 use ts_transport::PeerId;
 
-use super::{ControlRow, PeerDb, PeerTracker, TkaVerdictMemo};
+use super::{ControlRow, PeerDb, PeerTracker, TkaVerdictMemo, Upsert};
+
+/// What the host does to a row as `reconcile_full` installs it, given the row, and the row control
+/// sent (the retained map's, never the installed view): its disco merge (H7). The hook is the
+/// host's only coupling to the backend.
+pub(super) trait InstallHook: FnMut(&mut PeerDb, ControlRow<'_>, &Node) -> Upsert {}
+impl<T: FnMut(&mut PeerDb, ControlRow<'_>, &Node) -> Upsert> InstallHook for T {}
 
 /// What a pass is judged under, sampled by the host: Go's `b.tka`, the expiry manager's clock
 /// delta, and the local time (`b.clock.Now()`).
@@ -44,7 +51,7 @@ pub(super) struct Admission {
     pub(super) next_expiry: Option<DateTime<Utc>>,
 }
 
-/// [`NodeBackend::install`] refused a map without a self node (design §2d.1); nothing changed.
+/// [`NodeBackend::install_with`] refused a map without a self node (design §2d.1); nothing changed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MissingSelf;
 
@@ -62,23 +69,38 @@ pub(super) struct NodeBackend {
 impl NodeBackend {
     /// Install a whole map: expiry, then the lock filter, over every row (Go's netmap branch of
     /// `setControlClientStatusLocked`, `local.go:1966-1983,2131-2134`, then `nb.SetNetMap`).
-    pub(super) fn install(
+    pub(super) fn install_with(
         &mut self,
         map: Arc<FoldedMap>,
         ctx: &AdmitCtx<'_>,
+        hook: &mut impl InstallHook,
     ) -> Result<Admission, MissingSelf> {
         if map.self_node.is_none() {
             return Err(MissingSelf);
         }
         self.map = Some(map);
-        Ok(self.readmit(ctx))
+        Ok(self.readmit_with(ctx, hook))
+    }
+
+    /// [`install_with`](Self::install_with) with the plain row install, for the tests.
+    #[cfg(test)]
+    pub(super) fn install(
+        &mut self,
+        map: Arc<FoldedMap>,
+        ctx: &AdmitCtx<'_>,
+    ) -> Result<Admission, MissingSelf> {
+        self.install_with(map, ctx, &mut plain_hook)
     }
 
     /// The timer's and a clock change's pass, over the installed rows only, as Go's
     /// `handleNetmapExpiry` reruns with `netMapWithPeers` (`local.go:2255-2270`): a row whose key
     /// expired is flagged, and under a lock leaves with its broken key. It never adds a row, and a
-    /// flagged row stays flagged until a map or [`readmit`](Self::readmit) judges control's row.
-    pub(super) fn refilter_expiry(&mut self, ctx: &AdmitCtx<'_>) -> Admission {
+    /// flagged row stays flagged until a map or [`readmit_with`](Self::readmit_with) judges control's row.
+    pub(super) fn refilter_expiry_with(
+        &mut self,
+        ctx: &AdmitCtx<'_>,
+        hook: &mut impl InstallHook,
+    ) -> Admission {
         let Some(map) = self.map.clone() else {
             return Admission::default();
         };
@@ -87,13 +109,23 @@ impl NodeBackend {
             .keys()
             .filter_map(|&id| Some(self.peers.control_row(id)?.1))
             .collect();
-        self.admit(rows, &map, ctx)
+        self.admit(rows, &map, ctx, hook)
+    }
+
+    /// [`refilter_expiry_with`](Self::refilter_expiry_with) with the plain row install.
+    #[cfg(test)]
+    pub(super) fn refilter_expiry(&mut self, ctx: &AdmitCtx<'_>) -> Admission {
+        self.refilter_expiry_with(ctx, &mut plain_hook)
     }
 
     /// The lock's authority changed: the whole map is judged again under it, as Go filters the
     /// netmap whose sync produced the authority (`local.go:2106-2131`), so a row the old verdicts
     /// kept out comes back once the new ones admit it.
-    pub(super) fn readmit(&mut self, ctx: &AdmitCtx<'_>) -> Admission {
+    pub(super) fn readmit_with(
+        &mut self,
+        ctx: &AdmitCtx<'_>,
+        hook: &mut impl InstallHook,
+    ) -> Admission {
         let Some(map) = self.map.clone() else {
             return Admission::default();
         };
@@ -102,14 +134,22 @@ impl NodeBackend {
             .values()
             .map(|row| ControlRow::wire(row))
             .collect();
-        self.admit(rows, &map, ctx)
+        self.admit(rows, &map, ctx, hook)
+    }
+
+    /// [`readmit_with`](Self::readmit_with) with the plain row install.
+    #[cfg(test)]
+    pub(super) fn readmit(&mut self, ctx: &AdmitCtx<'_>) -> Admission {
+        self.readmit_with(ctx, &mut plain_hook)
     }
 
     /// Drop the map and every installed row (Go's `nb.SetNetMap(nil)`). The `PeerId`s are never
     /// handed out again.
     pub(super) fn reset(&mut self) -> Admission {
         self.map = None;
-        let (_, gone) = self.peers.reconcile_full(Vec::new(), install_row);
+        let (_, gone) = self
+            .peers
+            .reconcile_full(Vec::new(), |db, row| db.upsert_admitted(&row));
         Admission {
             deletions: gone.into_iter().collect(),
             ..Admission::default()
@@ -121,12 +161,38 @@ impl NodeBackend {
         &self.peers
     }
 
+    /// Record disco key state on the installed row `id`: the key it presents (control's, or a TSMP
+    /// one that holds the active slot) and its other known key. The host's disco writes (TSMP,
+    /// observed on receive) land here, through the index paths every row write takes.
+    pub(super) fn store_disco(
+        &mut self,
+        id: PeerId,
+        key: Option<DiscoPublicKey>,
+        inactive: Option<DiscoPublicKey>,
+    ) {
+        self.peers.update_view(id, |view| view.disco_key = key);
+        self.peers.set_inactive_disco_key(id, inactive);
+    }
+
+    /// The installed rows, for a test that seeds or reads them.
+    #[cfg(test)]
+    pub(super) fn peers_mut(&mut self) -> &mut PeerDb {
+        &mut self.peers
+    }
+
+    /// The lock verdicts of the last pass, for the memo's tests.
+    #[cfg(test)]
+    pub(super) fn verdicts(&self) -> &TkaVerdictMemo {
+        &self.verdicts
+    }
+
     /// The last map installed, unfiltered.
     pub(super) fn map(&self) -> Option<&Arc<FoldedMap>> {
         self.map.as_ref()
     }
 
     /// The rows of the map the lock filter keeps out: every row not installed.
+    #[cfg(test)]
     pub(super) fn tka_filtered(&self) -> impl Iterator<Item = &Arc<Node>> {
         let rows = self.map.iter().flat_map(|map| map.peers.values());
         rows.filter(|row| self.peers.has(&row.id).is_none())
@@ -138,6 +204,7 @@ impl NodeBackend {
         rows: Vec<ControlRow<'_>>,
         map: &FoldedMap,
         ctx: &AdmitCtx<'_>,
+        hook: &mut impl InstallHook,
     ) -> Admission {
         let projected = rows
             .into_iter()
@@ -161,7 +228,12 @@ impl NodeBackend {
             .filter_map(|(row, keep)| keep.then_some(row))
             .collect();
 
-        let (installed, absent) = self.peers.reconcile_full(admitted, install_row);
+        let (installed, absent) =
+            self.peers
+                .reconcile_full(admitted, |db, row| match map.peers.get(&row.view().id) {
+                    Some(wire) => hook(db, row, wire),
+                    None => db.upsert_admitted(&row),
+                });
         let mut out = Admission {
             deletions: absent.into_iter().collect(),
             next_expiry,
@@ -177,8 +249,9 @@ impl NodeBackend {
     }
 }
 
-/// Install one admitted row: identity is the row's control ID and the key control sent.
-fn install_row(db: &mut PeerDb, row: ControlRow<'_>) -> super::Upsert {
+/// The tests' row install: identity is the row's control ID and the key control sent.
+#[cfg(test)]
+fn plain_hook(db: &mut PeerDb, row: ControlRow<'_>, _wire: &Node) -> Upsert {
     db.upsert_admitted(&row)
 }
 

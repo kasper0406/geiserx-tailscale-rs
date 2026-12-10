@@ -181,11 +181,6 @@ impl<'n> ControlRow<'n> {
         &self.view
     }
 
-    /// The node key control sent for the row.
-    pub(crate) fn key(&self) -> NodePublicKey {
-        self.key
-    }
-
     pub(crate) fn set_disco_key(&mut self, key: Option<DiscoPublicKey>) {
         self.view.to_mut().disco_key = key;
     }
@@ -211,14 +206,15 @@ pub(crate) struct Upsert {
 /// makes it a new endpoint.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ViewEdit {
+    #[cfg_attr(not(test), expect(dead_code, reason = "no production caller reads it"))]
+    pub(crate) changed: bool,
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "no production caller reads it since the liveness maps left"
+            reason = "no production caller reads it since the disco hook"
         )
     )]
-    pub(crate) changed: bool,
     pub(crate) new_endpoint: bool,
 }
 
@@ -562,10 +558,10 @@ impl PeerDb {
 impl IndexState {
     /// Retract every index entry a departing (or replaced) peer holds.
     ///
-    /// Every retraction drops only `id`'s own claim ([`delete_holder`]), never another row's. Control can hand a churning peer's tailnet IP, MagicDNS name, node key or
-    /// disco key to a NEWER peer and deliver the new peer's upsert before the old peer's removal —
-    /// and `PeerTracker::apply_peer_update` applies a delta's upserts before its removals, so
-    /// that is the ordering this tree always uses. An unconditional delete here would wipe the
+    /// Every retraction drops only `id`'s own claim ([`delete_holder`]), never another row's.
+    /// Control can hand a churning peer's tailnet IP, MagicDNS name, node key or disco key to a
+    /// NEWER peer, and a whole map installs the new peer's row before the old one leaves when the
+    /// old one is replaced under its control ID. An unconditional delete here would wipe the
     /// live owner's entry, leaving a peer that is present and handshaking unresolvable by IP
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
@@ -1431,9 +1427,8 @@ mod test {
     /// successor already took over.
     ///
     /// Control can hand a churning peer's tailnet IP, MagicDNS name, disco key or node key to a
-    /// newer peer and deliver the newer peer's upsert first — which is what
-    /// `PeerTracker::apply_peer_update` does with every delta, since it applies upserts before
-    /// removals. An unconditional retraction in `IndexState::remove` then wipes the live owner's
+    /// newer peer and deliver the newer peer's row first (in an earlier map, or ahead of the old
+    /// peer's departure within one install). An unconditional retraction in `IndexState::remove` then wipes the live owner's
     /// rows, and a peer that is present and handshaking stops resolving by IP (whois, peerAPI
     /// source checks) or by disco key until the next full netmap.
     #[test]

@@ -13,8 +13,8 @@ use tokio::sync::watch;
 use ts_control::{
     AsyncControlClient, AuthKind, ControlTimeSample, Endpoint, EndpointType, Epoch,
     Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
-    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus, TkaSyncError,
-    tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+    SessionOpen, SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus,
+    TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
 };
 use ts_magicsock::SelfEndpointType;
 
@@ -22,6 +22,7 @@ use crate::{
     backend::{Backend, LogoutStep, StartupEvent},
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
+    peer_tracker::{Install, LegacyBits, Reset},
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
@@ -51,10 +52,10 @@ pub struct ControlRunner {
     /// `tkaFilterNetmapLocked`). `None` until start-up publishes a verified stored chain or the
     /// first sync succeeds, and reset to `None` when the lock is disabled. This is the SOLE
     /// delivery channel to the peer tracker (which holds the matching `Receiver` and samples it
-    /// once for each whole peer set it admits and each expiry sweep, and on each install of the
-    /// per-peer delta and patch paths): a `watch` cell, not a bus message, so the latest value is
-    /// always readable, never dropped under load, and writes are strictly ordered by this actor — a
-    /// disable (`None`) can never be reordered behind or dropped before a stale `Some`. Written
+    /// once for each map it installs and each pass over the installed rows): a `watch` cell, not a
+    /// bus message, so the latest value is always readable, never dropped under load, and writes
+    /// are strictly ordered by this actor — a disable (`None`) can never be reordered behind or
+    /// dropped before a stale `Some`. Written
     /// only on the actor thread, from start-up and from a committed sync. The published `Authority`
     /// has always passed `VerifiedAumChain::verify`, and only a verified disablement clears it
     /// ([`publish_authority_change`]).
@@ -179,8 +180,8 @@ pub struct Params {
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
 
     /// Sender for the runner's current epoch (Go's `b.cc`). The runner's [`Backend`] is the sole
-    /// writer: a logout moves it before anything else, and the peer tracker re-admits a retained peer set
-    /// only within the epoch that offered it.
+    /// writer: a logout moves it before anything else, and the peer tracker judges its installed map
+    /// again only within the epoch that offered it.
     pub(crate) epoch: watch::Sender<Epoch>,
 
     /// The profile's Tailnet-Lock chain store, opened by [`Runtime::spawn`](crate::Runtime) before
@@ -1661,8 +1662,39 @@ async fn replay_netmap_cache(
     };
     tracing::info!(peers, "replaying cached netmap on cold start");
 
-    if let Err(e) = env.publish(Arc::new(update)).await {
-        tracing::warn!(error = %e, "publishing the cached netmap");
+    // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
+    // withheld peers are an empty set, and the tracker still learns the self node and profiles.
+    let install = Install {
+        epoch: Epoch::initial(),
+        open: SessionOpen::Fresh,
+        map: Arc::new(ts_control::FoldedMap {
+            self_node: update.node.clone().map(Arc::new),
+            peers: match update.peer_update.as_ref() {
+                Some(ts_control::PeerUpdate::Full(rows)) => Arc::new(
+                    rows.iter()
+                        .map(|row| (row.id, Arc::new(row.clone())))
+                        .collect(),
+                ),
+                _ => Default::default(),
+            },
+            user_profiles: Arc::new(
+                update
+                    .user_profiles
+                    .iter()
+                    .map(|profile| (profile.id, Arc::new(profile.clone())))
+                    .collect(),
+            ),
+            ..ts_control::FoldedMap::default()
+        }),
+        cache_ack: None,
+        legacy: LegacyBits {
+            peers: update.peer_update.is_some(),
+            node: update.node.is_some(),
+            control_time: update.control_time,
+        },
+    };
+
+    if !publish_map(env, Arc::new(update), install).await {
         return None;
     }
 
@@ -1720,7 +1752,7 @@ pub(crate) async fn enforce_tka_authority(
 
 /// Make the change the authority asks for in the peer tracker's enforcement cell: a verified chain
 /// is enforced ([`enforce_tka_authority`]), and a verified disablement clears the cell (Go
-/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker admits its last whole peer set
+/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker judges its installed map
 /// again with no authority.
 pub(crate) async fn publish_authority_change(
     cache: Option<&ts_control::NetmapCacheWriter>,
@@ -2003,6 +2035,49 @@ fn spawn_sideband_reader(
     })
 }
 
+/// Publish a map's legacy `StateUpdate` and then its [`Install`] on the bus, as one pair under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order): no TSMP or observed disco key
+/// is published between them. The broker delivers every message the peer tracker takes in one
+/// order, so the tracker meets each disco key on the same side of the map as the update, where
+/// it installed the map when it installed from the update; and a subscriber of both values gets
+/// the update before any `PeerState` the map causes. Whether the update was handed to the bus.
+async fn publish_map(env: &crate::Env, update: Arc<StateUpdate>, install: Install) -> bool {
+    let _order = env.tracker_input_order().await;
+    if let Err(e) = env.publish(update).await {
+        tracing::error!(error = %e, "publishing netmap update");
+        return false;
+    }
+    if let Err(e) = env.publish(install).await {
+        tracing::error!(error = %e, "publishing the map to install");
+    }
+    true
+}
+
+/// A map's legacy projection and the [`Install`] the peer tracker gets for it: the projection's
+/// peers/self bits decide the tracker's publication, and the frame's cache acknowledgement rides
+/// the install.
+pub(crate) fn map_messages(
+    legacy: &mut crate::compat::LegacyProjection,
+    open: SessionOpen,
+    map: Arc<ts_control::FoldedMap>,
+    cache_ack: Option<ts_control::NetmapCacheAck>,
+    epoch: Epoch,
+) -> (StateUpdate, Install) {
+    let update = legacy.project(open, &map);
+    let install = Install {
+        epoch,
+        open,
+        legacy: LegacyBits {
+            peers: update.peer_update.is_some(),
+            node: update.node.is_some(),
+            control_time: update.control_time,
+        },
+        cache_ack,
+        map,
+    };
+    (update, install)
+}
+
 /// Copy the client's latest control time to the peer tracker's cell, if it is of the current
 /// epoch. Two writers do this: the sideband reader, for keep-alives, and the runner before it
 /// publishes each netmap, so that the tracker finds that netmap's sample, or a later one, when it
@@ -2034,24 +2109,21 @@ impl ControlRunner {
     /// arrival. The running authority task is stopped and joined first, so nothing of the old
     /// epoch writes the profile's chain after the logout returns (design F2a-3).
     async fn enter_epoch(&mut self) {
-        // The epoch moved first (`Backend::logout`), so from here on the peer tracker installs
-        // nothing of the old session's peer set again, not even for an authority the stopped
-        // sync below committed (review 88 R3-H4).
+        // The epoch moved first (`Backend::logout`). The peer tracker drops the old session's map
+        // (Go `resetForProfileChangeLocked`); the broker delivers in publication order, so the
+        // reset lands behind every map of the old epoch the runner published. It is published
+        // before the sync below is stopped, and an authority that sync commits before the tracker
+        // takes the reset is refused by the tracker's epoch guard (the shared epoch already moved),
+        // so it never judges the old map.
         let epoch = self.backend.epoch();
+        if let Err(e) = self.params.env.publish(Reset { epoch }).await {
+            tracing::error!(error = %e, "publishing the end of the control epoch");
+        }
         self.finish_tka_task().await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
-        // Behind every update the old epoch published: the peer tracker drops the old set.
-        if let Err(e) = self
-            .params
-            .env
-            .publish(crate::peer_tracker::EpochStarted(epoch))
-            .await
-        {
-            tracing::error!(error = %e, "publishing the new control epoch");
-        }
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
@@ -2091,6 +2163,7 @@ impl ControlRunner {
     async fn on_map_frame(
         &mut self,
         msg: Arc<StateUpdate>,
+        install: Install,
         lock: Option<&TkaStatus>,
         ctx: &mut Context<Self, ()>,
     ) {
@@ -2161,12 +2234,11 @@ impl ControlRunner {
         let epoch = self.backend.epoch();
         forward_control_time(&mut self.client_clock, &self.params.control_time, || epoch);
 
-        // The netmap cache is acknowledged by the peer tracker once it has installed this
-        // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
-        // installing it.
-        if let Err(e) = self.params.env.publish(msg).await {
-            tracing::error!(error = %e, "publishing netmap update");
-        }
+        // The netmap cache is acknowledged by the peer tracker once it has installed this map
+        // (`ts_control::NetmapCacheAck`, which rides the install), not here: handing the update to
+        // the bus is not installing it. The update is enqueued first, then the install, so the
+        // broker queues the update before any `PeerState` the map causes.
+        publish_map(&self.params.env, msg, install).await;
     }
 }
 
@@ -2187,9 +2259,14 @@ impl Message<Status> for ControlRunner {
         if let Some(map) = st.map {
             match map.change {
                 MapChange::Rebuild { open, map: folded } => {
-                    let mut update = self.legacy.project(open, &folded);
-                    update.netmap_cache = map.cache_ack;
-                    self.on_map_frame(Arc::new(update), folded.tka.as_ref(), ctx)
+                    let (update, install) = map_messages(
+                        &mut self.legacy,
+                        open,
+                        folded.clone(),
+                        map.cache_ack,
+                        self.backend.epoch(),
+                    );
+                    self.on_map_frame(Arc::new(update), install, folded.tka.as_ref(), ctx)
                         .await;
                 }
                 _ => tracing::warn!("unsupported map change"),
@@ -4487,3 +4564,4 @@ mod forward_control_time_tests {
         assert_eq!(*tracker.borrow(), Some(sample(epoch, 2_800)));
     }
 }
+
