@@ -116,6 +116,9 @@ pub struct ControlRunner {
     /// The `StateUpdate` published for each accepted map, until the bus subscribers read
     /// installed state.
     legacy: crate::compat::LegacyProjection,
+    /// The keys control RPCs use, and the node key the engine runs under (see
+    /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
+    handoff: crate::key_handoff::KeyHandoff,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -187,6 +190,13 @@ pub struct Params {
     /// this runner starts and, for a configured directory, under the profile's lease, which the
     /// runner holds until it is dropped (design F2a-3).
     pub(crate) tka_store: TkaChainStore,
+
+    /// The actors a node-key handoff switches, in Go's order: the direct underlay (magicsock),
+    /// DERP, then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all three before this
+    /// runner.
+    pub(crate) direct: ActorRef<crate::direct::DirectManager>,
+    pub(crate) multiderp: ActorRef<crate::multiderp::Multiderp>,
+    pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
 }
 
 #[doc(hidden)]
@@ -509,6 +519,14 @@ impl kameo::Actor for ControlRunner {
         // `Receiver` lives on the peer tracker; this sender is the sole writer (enforce on sync,
         // clear on disable).
         let tka_authority = params.tka_authority.clone();
+        // Start-up registration (`check_auth`, `start_registered`) ran under the start-up keys, as
+        // no status exists yet to name another; the first `Persist` replaces them for RPCs.
+        let handoff = crate::key_handoff::KeyHandoff::new(
+            params.env.keys.clone(),
+            params.direct.clone(),
+            params.multiderp.clone(),
+            params.dataplane.clone(),
+        );
 
         Ok(Self {
             client,
@@ -528,6 +546,7 @@ impl kameo::Actor for ControlRunner {
             client_clock,
             tasks,
             legacy: Default::default(),
+            handoff,
         })
     }
 
@@ -559,14 +578,19 @@ impl ControlRunner {
     /// `lock` is `None` for a map session with no `TKAInfo`, which reads as the lock off, as Go's
     /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
     /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
-    async fn maybe_sync_tka(&mut self, lock: Option<&TkaStatus>, self_ref: ActorRef<Self>) {
-        let params = &self.params;
+    async fn maybe_sync_tka(
+        &mut self,
+        lock: Option<&TkaStatus>,
+        keys: Arc<ts_keys::NodeState>,
+        self_ref: ActorRef<Self>,
+    ) {
+        let config = &self.params.config;
         take_lock_status(
             &mut self.authority,
             self.client.netmap_cache(),
             &self.tka_authority,
             lock,
-            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+            |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
         )
         .await;
     }
@@ -592,14 +616,15 @@ impl ControlRunner {
         generation: u64,
         self_ref: ActorRef<Self>,
     ) {
-        let params = &self.params;
+        let config = &self.params.config;
+        let keys = self.handoff.keys().clone();
         let enforced = take_task_result(
             &mut self.authority,
             self.client.netmap_cache(),
             &self.tka_authority,
             result,
             generation,
-            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+            |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
         )
         .await;
         let Some(authority) = enforced else {
@@ -1064,7 +1089,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     // Sign the node key with our network-lock key, then submit the raw-CBOR NKS.
                     let nks = ts_tka::NodeKeySignature::sign_direct(
@@ -1117,7 +1142,7 @@ mod msg_impl {
                 // across the await). No head ⇒ no lock to disable ⇒ Unsupported.
                 let head = self.tka.borrow().as_ref().map(|s| s.head.clone());
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = match head {
                         Some(head) => {
@@ -1170,7 +1195,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = tka_init_run(&config, &keys, disablement_secret).await;
                     replier.send(result);
@@ -1276,7 +1301,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = ts_control::fetch_id_token(&config, &keys, &audience).await;
                     replier.send(result);
@@ -1358,7 +1383,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = ts_control::set_dns(&config, &keys, &name, "TXT", &value).await;
                     replier.send(result);
@@ -1411,7 +1436,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = issue_certificate(&config, &keys, &name).await;
                     replier.send(result);
@@ -1441,7 +1466,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = issue_cert_pair(&config, &keys, &name).await;
                     replier.send(result);
@@ -1739,12 +1764,12 @@ pub(crate) async fn publish_authority_change(
 /// [`TkaSynced`] self-message.
 fn start_tka_task(
     authority: &mut TkaAuthority,
-    params: &Params,
+    config: &ts_control::Config,
+    keys: Arc<ts_keys::NodeState>,
     kind: SyncKind,
     runner: ActorRef<ControlRunner>,
 ) {
-    let config = params.config.clone();
-    let keys = params.env.keys.clone();
+    let config = config.clone();
     authority.start(
         kind,
         move |current| run_tka_sync(config, keys, current, kind),
@@ -2085,8 +2110,9 @@ impl ControlRunner {
         &mut self,
         msg: Arc<StateUpdate>,
         lock: Option<&TkaStatus>,
+        keys: Arc<ts_keys::NodeState>,
         ctx: &mut Context<Self, ()>,
-    ) {
+    ) -> bool {
         if let Some(node) = msg.node.as_ref() {
             // Reflect node-key expiry into the device state. Control delivering a self-node
             // whose key is in the past means the node must re-authenticate; the arrival of a
@@ -2138,7 +2164,8 @@ impl ControlRunner {
         // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
         // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
         // its disablement secret, and only a secret the chain verifies turns the lock off.
-        self.maybe_sync_tka(lock, ctx.actor_ref().clone()).await;
+        self.maybe_sync_tka(lock, keys, ctx.actor_ref().clone())
+            .await;
 
         // Track the DNS config for `Device::dns_config` (the daemon's `tnet dns status`) and
         // its cert-domain list for `Device::cert_domains`. See `retain_dns_config`: a delta
@@ -2157,9 +2184,49 @@ impl ControlRunner {
         // The netmap cache is acknowledged by the peer tracker once it has installed this
         // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
         // installing it.
-        if let Err(e) = self.params.env.publish(msg).await {
+        publish_netmap_update(&self.params.env, msg).await
+    }
+}
+
+/// Hand a map's update to the bus, and say whether it got there: a handoff waits for a map the
+/// tracker was handed.
+pub(crate) async fn publish_netmap_update(env: &crate::env::Env, msg: Arc<StateUpdate>) -> bool {
+    match env.publish(msg).await {
+        Ok(()) => true,
+        Err(e) => {
             tracing::error!(error = %e, "publishing netmap update");
+            false
         }
+    }
+}
+
+/// A status's map and `Persist`, as the runner takes them: the `Persist` first, then the map's
+/// frame, which sees the keys the `Persist` names, then the engine handoff if the map carries them.
+/// A status with no map only adopts its `Persist`.
+pub(crate) async fn handle_status_map(
+    handoff: &mut crate::key_handoff::KeyHandoff,
+    legacy: &mut crate::compat::LegacyProjection,
+    st: Status,
+    frame: impl AsyncFnOnce(Arc<StateUpdate>, Option<&TkaStatus>, Arc<ts_keys::NodeState>) -> bool,
+) {
+    let persist = st.persist.as_ref();
+    let Some(map) = st.map else {
+        handoff.adopt(persist);
+        return;
+    };
+    match map.change {
+        MapChange::Rebuild { open, map: folded } => {
+            let mut update = legacy.project(open, &folded);
+            update.netmap_cache = map.cache_ack;
+            // The folded map's self node, not `update.node`, which only a change carries.
+            let self_key = folded.self_node.as_ref().map(|node| node.node_key);
+            handoff
+                .on_map(persist, self_key, async |keys| {
+                    frame(Arc::new(update), folded.tka.as_ref(), keys).await
+                })
+                .await;
+        }
+        _ => tracing::warn!("unsupported map change"),
     }
 }
 
@@ -2171,23 +2238,21 @@ impl Message<Status> for ControlRunner {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
-        if let Some(auth) = st.auth {
-            self.on_auth(auth.kind);
+        if let Some(auth) = &st.auth {
+            self.on_auth(auth.kind.clone());
         }
         if let Some(err) = &st.err {
             tracing::warn!(error = %err, "control map poll");
         }
-        if let Some(map) = st.map {
-            match map.change {
-                MapChange::Rebuild { open, map: folded } => {
-                    let mut update = self.legacy.project(open, &folded);
-                    update.netmap_cache = map.cache_ack;
-                    self.on_map_frame(Arc::new(update), folded.tka.as_ref(), ctx)
-                        .await;
-                }
-                _ => tracing::warn!("unsupported map change"),
-            }
-        }
+        // The handoff is cloned and the projection taken out so the frame can borrow the runner.
+        let mut handoff = self.handoff.clone();
+        let mut legacy = std::mem::take(&mut self.legacy);
+        handle_status_map(&mut handoff, &mut legacy, st, async |update, lock, keys| {
+            self.on_map_frame(update, lock, keys, ctx).await
+        })
+        .await;
+        self.legacy = legacy;
+        self.handoff = handoff;
     }
 }
 

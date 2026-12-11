@@ -439,6 +439,25 @@ impl DataplaneActor {
         )
     }
 
+    /// Switch the tunnel to `keys` (the tunnel step of a node-key handoff, Go
+    /// `Device.SetPrivateKey`). The change runs under the dataplane guard; the retired initiations
+    /// are wiped after it is released.
+    #[message]
+    pub async fn set_private_key(&self, keys: Arc<ts_keys::NodeKeyPair>) {
+        let changed = self
+            .dataplane
+            .inner()
+            .await
+            .wireguard
+            .set_private_key((*keys).clone());
+        tracing::info!(
+            removed_peer = ?changed.removed_peer(),
+            retired_initiations = changed.retired_initiations(),
+            "the tunnel switched to a new node key"
+        );
+        drop(changed);
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.
@@ -1361,5 +1380,26 @@ mod tests {
         assert_eq!(targets.len(), 1, "a departed peer is no longer a target");
         assert!(targets.contains_key(&a));
         assert!(!targets.contains_key(&b));
+    }
+}
+
+/// What the runner's handoff tests read off a live [`DataplaneActor`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// The public half of the key the tunnel runs under.
+    pub(crate) struct TunnelKey;
+
+    impl Message<TunnelKey> for DataplaneActor {
+        type Reply = Option<ts_keys::NodePublicKey>;
+
+        async fn handle(
+            &mut self,
+            _: TunnelKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            Some(self.dataplane.inner().await.wireguard.public_key())
+        }
     }
 }
